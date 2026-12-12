@@ -1,0 +1,13 @@
+# Large runtime binaries & models (distributed via GitHub Releases / auto-download)
+bin/
+intel-runtime/
+models/
+logs/
+*.gguf
+*.bin
+*.zip
+*.log
+__pycache__/
+*.pyc
+config/strata-b580-q4km.json
+service-state*.json

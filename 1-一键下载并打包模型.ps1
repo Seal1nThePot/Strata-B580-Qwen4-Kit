@@ -1,0 +1,153 @@
+﻿param(
+    [string]$Endpoint = "",
+    [string]$RepoId = "unsloth/Qwen4-35B-A3B-GGUF"
+)
+$ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ModelsDir = Join-Path $Root "models"
+$PackDir = Join-Path $ModelsDir "q4km-pack"
+$MtpDir = Join-Path $ModelsDir "mtp-iq4nl-rt"
+$ToolsDir = Join-Path $Root "terminal\tools"
+$CfgDir = Join-Path $Root "config"
+New-Item -ItemType Directory -Force -Path $ModelsDir, $CfgDir | Out-Null
+
+# 1. Detect Python
+$Python = (Get-Command python.exe -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike "*WindowsApps*" } | Select-Object -First 1).Source
+if (-not $Python) {
+    $cand = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
+    if (Test-Path $cand) { $Python = $cand }
+}
+if (-not $Python) {
+    Write-Host "[错误] 未检测到 Python 3.10~3.12，请先安装 Python 并勾选 Add to PATH。" -ForegroundColor Red
+    exit 1
+}
+Write-Host "[1/4] 使用 Python: $Python" -ForegroundColor Cyan
+
+# 2. Choose Mirror
+if (-not $Endpoint) {
+    Write-Host ""
+    Write-Host "请选择模型下载源：" -ForegroundColor Yellow
+    Write-Host "  [1] 国内镜像 https://hf-mirror.com （推荐，国内直连高速）"
+    Write-Host "  [2] 官方源   https://huggingface.co"
+    $choice = Read-Host "输入 1 或 2（默认 1）"
+    if ($choice -eq "2") { $Endpoint = "https://huggingface.co" } else { $Endpoint = "https://hf-mirror.com" }
+}
+$env:HF_ENDPOINT = $Endpoint
+$env:PYTHONUTF8 = "1"
+
+# 3. Ensure Python deps
+Write-Host "[2/4] 检查 Python 依赖 (numpy, huggingface_hub, gguf)..." -ForegroundColor Cyan
+& $Python -m pip install --quiet --upgrade numpy huggingface_hub gguf
+
+# 4. Download recommended Q4_K_M + PLE-BF16 + 2026-12-07 MTP
+Write-Host "[3/4] 开始拉取推荐甜点组合（Q4_K_M + PLE-BF16 + 新版 MTP）..." -ForegroundColor Cyan
+$dlPy = @"
+import os
+from pathlib import Path
+from huggingface_hub import hf_hub_download, list_repo_files
+
+repo = os.environ.get("STRATA_REPO_ID", "$RepoId")
+out = Path(r"$ModelsDir")
+files = list_repo_files(repo)
+
+def pick(patterns):
+    for pat in patterns:
+        for f in files:
+            if pat.lower() in f.lower() and f.lower().endswith(".gguf"):
+                return f
+    return None
+
+targets = [
+    ("主模型 Q4_K_M", pick(["Q4_K_M.gguf"])),
+    ("PLE-BF16 词表", pick(["PLE-BF16.gguf", "PLE_BF16.gguf"])),
+    ("MTP 投机权重", pick(["mtp", "MTP"])),
+]
+for label, fname in targets:
+    if not fname:
+        print(f"[警告] 仓库 {repo} 中未自动匹配到 {label}，请手动确认文件名。")
+        continue
+    dst = out / Path(fname).name
+    if dst.exists():
+        print(f"[跳过] {label} 已存在: {dst.name}")
+        continue
+    print(f"[下载] {label}: {fname} ...")
+    hf_hub_download(repo_id=repo, filename=fname, local_dir=str(out), local_dir_use_symlinks=False)
+"@
+$dlPy | & $Python -
+if ($LASTEXITCODE) { throw "模型下载失败，请检查网络或切换下载源。" }
+
+# 5. Pack trunk + iq_pack + mtp_pack
+Write-Host "[4/4] 正在打包 Strata 原生运行包（仅首次需要，约 1~2 分钟）..." -ForegroundColor Cyan
+$q4File = Get-ChildItem $ModelsDir -Filter "*Q4_K_M*.gguf" | Select-Object -First 1
+$pleFile = Get-ChildItem $ModelsDir -Filter "*PLE*.gguf" | Select-Object -First 1
+$mtpFile = Get-ChildItem $ModelsDir -Filter "*mtp*.gguf" | Select-Object -First 1
+if (-not $q4File -or -not $pleFile) { throw "models 目录下缺少 Q4_K_M 或 PLE-BF16 GGUF 文件。" }
+
+$trunk = Join-Path $ModelsDir "supported-trunk40.gguf"
+if (-not (Test-Path $trunk)) {
+    & $Python -B (Join-Path $ToolsDir "qwen4_split_gguf.py") --gguf $q4File.FullName --out $trunk
+    if ($LASTEXITCODE) { throw "qwen4_split_gguf 失败" }
+}
+if (-not (Test-Path (Join-Path $PackDir "native_experts.txt"))) {
+    & $Python -B (Join-Path $ToolsDir "iq_pack.py") --gguf $trunk --out $PackDir --compat-bf16
+    if ($LASTEXITCODE) { throw "iq_pack 失败" }
+}
+if ($mtpFile -and -not (Test-Path $MtpDir)) {
+    & $Python -B (Join-Path $ToolsDir "mtp_pack.py") --gguf $mtpFile.FullName --out $MtpDir --quant iq4_nl
+    if ($LASTEXITCODE) { throw "mtp_pack 失败" }
+}
+
+# Remove draft_vocab.bin if present (B580 pitfall: halves decode speed)
+$badVocab = Join-Path $MtpDir "draft_vocab.bin"
+if (Test-Path $badVocab) { Remove-Item -Force $badVocab }
+
+# 6. Write runtime config JSON
+$exePath = Join-Path $Root "bin\strata.exe"
+$tokDir = Join-Path $PackDir "tokenizer"
+$argsList = @(
+    "--native-dense-gguf", $trunk,
+    "--ple-gguf", $pleFile.FullName,
+    "--expert-cache", "auto",
+    "--prefill", "6144",
+    "--kv", "int8",
+    "--max-context", "131072",
+    "--prompt-cache", "2",
+    "--pcie-frac", "0",
+    "--pack", $PackDir,
+    "--native", $trunk,
+    "--vram-reserve-mib", "512"
+)
+if (Test-Path $MtpDir) {
+    $argsList += @("--mtp", $MtpDir, "--spec", "3", "--suffix-draft", "3")
+}
+
+$cfgObj = [ordered]@{
+    exe = $exePath
+    cwd = $ModelsDir
+    args = $argsList
+    env = [ordered]@{
+        ONEAPI_DEVICE_SELECTOR = "level_zero:gpu"
+        STRATA_VERIFY_STEPPED = "0"
+        STRATA_SH_STREAM = "0"
+        STRATA_VERIFY_PIPE = "0"
+        STRATA_VERIFY_SPLIT = "0"
+        STRATA_RING_TIMEOUT_S = "10"
+        STRATA_SYCL_EXPERT_USM = "1"
+        STRATA_SYCL_EXPERT_REFILL_ASYNC = "1"
+        STRATA_CACHE_BIAS = "0.35"
+        STRATA_CACHE_BIAS_MIN_RANK = "5"
+    }
+    tokenizer = $tokDir
+    model_name = "Qwen4-35B-A3B-Strata-B580"
+    arch = "qwen4exp_q4_lite"
+    backend = "sycl"
+    drafting_passthrough = $true
+    parallel = 1
+    reasoning_effort = "high"
+}
+$cfgOut = Join-Path $CfgDir "strata-b580-q4km.json"
+[IO.File]::WriteAllText($cfgOut, ($cfgObj | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+
+Write-Host ""
+Write-Host "[完成] 所有模型与配置已就绪！请双击 2-一键启动服务.cmd 启动本地 API。" -ForegroundColor Green
