@@ -109,14 +109,14 @@ $argsList = @(
     "--native-dense-gguf", $trunk,
     "--ple-gguf", $pleFile.FullName,
     "--expert-cache", "auto",
-    "--prefill", "6144",
+    "--prefill", "2048",
     "--kv", "int8",
     "--max-context", "131072",
     "--prompt-cache", "2",
     "--pcie-frac", "0",
     "--pack", $PackDir,
     "--native", $trunk,
-    "--vram-reserve-mib", "512"
+    "--vram-reserve-mib", "1152"
 )
 if (Test-Path $MtpDir) {
     $argsList += @("--mtp", $MtpDir, "--spec", "3", "--suffix-draft", "3")
@@ -135,7 +135,7 @@ $cfgObj = [ordered]@{
         STRATA_RING_TIMEOUT_S = "10"
         STRATA_SYCL_EXPERT_USM = "1"
         STRATA_SYCL_EXPERT_REFILL_ASYNC = "1"
-        STRATA_CACHE_BIAS = "0.35"
+        STRATA_CACHE_BIAS = "0.45"
         STRATA_CACHE_BIAS_MIN_RANK = "5"
     }
     tokenizer = $tokDir
