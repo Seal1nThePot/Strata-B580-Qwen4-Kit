@@ -56,3 +56,47 @@
 | `--prompt-cache 3` + `--prompt-cache-tail` | **建议提交** | 仅多占约百 MB 内存，大幅改善多轮/Agent 首字延迟 |
 | `"fit_max_tokens": true` | **建议提交** | 消除客户端大 `max_tokens` 引发的 400 报错 |
 | `"lazy_load": true` + `"idle_unload_s": 1800` | **建议可选/写进文档** | 适合日常兼顾办公的机器；若默认开启，首条请求会等待 1～2 分钟加载，可能被新手误以为卡死 |
+
+---
+
+## 四、 Strata v0.2.30 (`0.1.79`) B580 (`bmg-g21`) 补丁、去冗余与逐毫秒调优实测
+
+针对上游 `Niko1221/Strata v0.2.30`（引擎 `0.1.79`），在 Intel Arc B580 (`bmg-g21`, Windows) 上完成了源码级补丁移植、冗余剥离与 `STRATA_VERIFY_PROFILE=1` GPU 硬件级逐阶段剖析。补丁文件已同步至 [patches/0.1.79-bmg-g21-lean.patch](patches/0.1.79-bmg-g21-lean.patch)。
+
+### 1. 源码补丁与编译期去冗余（体积 `154.7 MB -> 126.9 MB`）
+1. **移植 B580 缓存感知路由补丁**：在 `native_router.hpp`、`native_router.dp.cpp` 与 `verify.cpp` 恢复 `route_adaptive_256_top8`（`STRATA_CACHE_BIAS=0.45` + `STRATA_CACHE_BIAS_MIN_RANK=5`），将 Expert Cache 命中率从 `86%` 拉升至 `93%~95%`。
+2. **移除 Windows `iq_kernels.dp.cpp` 禁用 FMA 选项**：移除 `engine/sycl/CMakeLists.txt` 中 Windows 专用的 `/fp:precise /clang:-ffp-contract=off`，恢复 GPU 专家解码的 FMA 融合乘加吞吐。
+3. **编译期彻底剔除 `.strata v3 (Q4S)` 冗余**：CMake 构建增加 `-DSTRATA_Q4S=OFF`，剥离 19 个冗余编译单元（`q4s_expert.dp.cpp`、`q4_moe_cpu`、`zstd-dec` 等）与运行期 `#if defined(STRATA_HAVE_Q4S)` 分支。
+4. **单卡消除双卡 EP 分支**：将 `verify.hpp` 中 `ep_on()` 固定返回 `false`，编译期死代码消除双卡 Expert Parallelism 逻辑。
+5. **正确 AOT 目标**：上游官方预编译包为 `bmg-g31`（Arc Pro B60/B70），B580 必须使用 `-DSTRATA_SYCL_AOT=bmg-g21 -DSTRATA_SYCL_PARITY=OFF -DSTRATA_SYCL_NO_ONEMKL=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_Q4S=OFF` 自行编译。
+
+### 2. Windows + Level Zero 逐毫秒根因与极限加速开关
+通过 `STRATA_VERIFY_PROFILE=1` 逐阶段硬件时钟定位，发现 `0.1.79` 在 Windows B580 上的两个默认负优化与三个上游隐藏加速开关：
+
+| 环境变量 | 实测单步收益 | 原理说明 |
+| :--- | :--- | :--- |
+| `STRATA_SYCL_VMM=0` | **省 `-3.6 ms/window`** | 关闭 `0.1.79` 新增的 Level Zero VMM，消除 Windows WDDM 虚拟显存页表映射开销，同时恢复 MTP 接受率 |
+| `STRATA_HOST_UNCACHED=0` | **省 `-2.9 ms/window`**（冷轮省 `10+ ms`） | `0.1.79` 通过 `ze_abi.hpp` 默认启用 `ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED`，导致 CPU 专家池读写 doorbell 与激活张量全部绕过 CPU Cache、`waitCPU` 暴增 20 倍；关闭后 `waitCPU` 从 `3.00 ms` 跌回 `0.14 ms` |
+| `STRATA_MMVQ_KREG=1` | **合计再省 `-2.8 ms/window`** | 启用 Q4_K/Q5_K/Q6_K/IQ4_XS 小 batch (1–8 列) KREG kernel，正好匹配 `--spec 3` (`T=4`) 验证窗口 |
+| `STRATA_GR_FUSED=1` | 见上 | 启用双 kernel BF16 hyper-connection 读取 |
+| `STRATA_IQ_DECODE_FAST=1` | 见上 | 启用更轻量的分组专家 IQ 解码 kernel |
+
+### 3. 1:1 同口径实测对比（B580 12 GB + Ryzen 9 9900X，`--spec 3 --suffix-draft 3 --kv int8`）
+
+#### (A) 原生单卡 `strata.exe` 短上下文（17 tok -> 192 decode，GPU 硬件时钟）
+| 版本 / 配置 | Verify 窗口耗时 (`T=4`) | `waitCPU` | 原生 Decode |
+| :--- | :---: | :---: | :---: |
+| `0.1.74` 本地自定义版（基准） | `21.56 ms/window` | `0.13 ms` | `126.71 tok/s` |
+| `0.1.79` 补丁+去冗余（默认 VMM/Uncached） | `27.71 ms/window` | `3.89 ms` | `100.63 tok/s` |
+| `0.1.79` 补丁+去冗余 + `VMM=0` | `24.12 ms/window` | `2.90 ms` | `105.27 tok/s` |
+| **`0.1.79` 补丁+去冗余 + 终极五开关** | **`18.75 ms/window` (-13%)** | **`0.14 ms`** | **`138.29 tok/s` (+9.1%)** |
+
+#### (B) 生产 `server.py` 7.3K 长上下文（7,309 tok prompt + 512 decode，`temperature=0`，2 轮）
+| 版本 / 配置 | Prefill (R1) | Decode (R1 / R2) | 端到端总耗时 (R1) |
+| :--- | :---: | :---: | :---: |
+| `0.1.79` 原版 `bmg-g21`（无补丁） | `1216.2 tok/s` | `56.6 / 58.6 tok/s` | `15 s` |
+| `0.1.79` 补丁+去冗余（默认 env） | `1219.5 tok/s` | `65.3 / 66.7 tok/s` (+15%) | `14 s` |
+| `0.1.79` 补丁+去冗余 + 终极五开关 | `1101.9 tok/s` | `72.6 / 78.1 tok/s` (+33%) | `13 s` |
+| `0.1.74` 本地自定义版（现役） | `1011.6 tok/s` | **`85.7 / 86.6 tok/s`** | `13 s` |
+
+> **选型结论**：短上下文原生吞吐上，精简打补丁+五开关的 `0.1.79` 已以 `18.75 ms/window (138.3 tok/s)` 全面反超 `0.1.74` (`21.56 ms, 126.7 tok/s`)；但在 7K+ 长上下文 `server.py` 场景下，`0.1.74` 在 Decode 上仍保持约 `8.5 tok/s` 优势，而 `0.1.79` 在 Prefill 更快（端到端总耗时同为 `13 s`）。日常长对话优先留用 `0.1.74`，如需 `0.1.79` 新特性则务必套用本仓库补丁与上述五项环境变量。
