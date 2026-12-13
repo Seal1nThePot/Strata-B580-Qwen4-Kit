@@ -111,8 +111,10 @@ $argsList = @(
     "--expert-cache", "auto",
     "--prefill", "2048",
     "--kv", "int8",
+    "--kv-grow",
     "--max-context", "131072",
-    "--prompt-cache", "2",
+    "--prompt-cache", "3",
+    "--prompt-cache-tail",
     "--pcie-frac", "0",
     "--pack", $PackDir,
     "--native", $trunk,
@@ -145,6 +147,7 @@ $cfgObj = [ordered]@{
     drafting_passthrough = $true
     parallel = 1
     reasoning_effort = "high"
+    fit_max_tokens = $true
 }
 $cfgOut = Join-Path $CfgDir "strata-b580-q4km.json"
 [IO.File]::WriteAllText($cfgOut, ($cfgObj | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
