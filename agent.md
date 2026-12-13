@@ -149,9 +149,12 @@
   1. `df2_q8_tile`：将 34 字节 GGML `Q8_0` block（2B fp16 scale + 32B int8）重排为与 CUDA 一致的 8-row × 512-col 分块 `qs` 平面（4096 B/step）与 `d` 平面。
   2. `gemm8p_launch` / `gemm8p_nc`：对称于 `gemm4p_launch` 的 SIMD16 pair 内核，直接按 `sycl::int4` 加载 16 字节 int8 权重执行 4 次 `STRATA_DP4A`，免去 Q4_0 的位运算解包。
 - **实测收益**（[`docs/bench-dflash2-q8-vs-q4.json`](docs/bench-dflash2-q8-vs-q4.json)）：仅多占 `153 MiB` 显存（`-71` 槽位，`3,951 → 3,880`），3 轮综合 Decode 从 `120.01` 飙升至 **`125.14 tok/s`（+5.13 tok/s）**，总接受率 `74.3% → 77.4%`（英文推理 `+5.9%`），`tok/rd` 从 `2.85 → 3.30`。
+- **单可执行文件双兼容**：编译后的同一个 `strata.exe` 同时支持 `Q4_0` 与 `Q8_0` 两种 DFlash2 pack（按 pack 内 tensor dtype 自动分发 `gemm4p_launch` / `gemm8p_launch`），**无需维护两个 exe 版本**；12 GB B580 日常直接推荐 `Q8_0` pack，`Q4_0` 仅作为显存紧张（高分屏接独显 / 多路并发）时的备选。
 
-### 3. 48 GB 桌面机防内存锁死：`STRATA_NO_LARGEPAGES=1`
-- 开启 Windows `SeLockMemoryPrivilege` 后，`strata.exe` 会用 2 MB Large Pages 把 `18.6 GiB` 专家池物理锁死在 RAM（不可分页），叠加 WDDM 显存镜像与 256K 流式 KV 后，48 GB 机器日常总内存会顶到 `44.1 / 45.7 GB`（96%），导致其他软件卡顿或撞 Commit 上限。
-- **解法**：在日常生产配置 `env` 中加入 `"STRATA_NO_LARGEPAGES": "1"`（保留系统大页权限供压测随时启用）。实测 `Q4_0` 开大页 `119.72 tok/s` vs 关大页 `120.01 tok/s`，**零掉速**且恢复 Windows 正常分页能力。
+### 3. 48 GB 桌面机内存与 Commit 红线调优（`STRATA_NO_LARGEPAGES=1` + 页面文件）
+- **物理内存锁死问题**：开启 Windows `SeLockMemoryPrivilege` 后，`strata.exe` 会用 2 MB Large Pages 把 `18.6 GiB` 专家池物理锁死在 RAM（不可分页），叠加 ~10–11 GiB WDDM 显存镜像与 2.58 GiB 256K 流式 KV 后，48 GB（45.66 GB 可用）机器总物理内存会顶到 `44.1 / 45.7 GB`（96.6%）。
+  - **解法**：在日常生产配置 `env` 中加入 `"STRATA_NO_LARGEPAGES": "1"`（保留系统大页权限供压测随时启用）。实测 `Q4_0` 开大页 `119.72 tok/s` vs 关大页 `120.01 tok/s`，**零掉速**，物理内存占用立刻从 `96.6%` 降至 `~81%`（多腾出 ~7 GB 物理内存）。
+- **虚拟内存提交（Commit Limit）红线问题**：满血 `strata.exe` 单进程虚拟提交约 `32.9 GB`，若 Windows 手动固定了较小的 `pagefile.sys`（如 9.5 GB，导致总 Commit Limit 仅 `54.9 GB`），即使物理内存还剩 8 GB，总 Commit 也会顶到 `98.7%` 引发浏览器/IDE 闪退。
+  - **解法**：将 Windows 分页文件设为 **自动管理** 或手动扩充至 **初始 `16384 MB` / 最大 `32768 MB`**（仅作虚拟提交记账空间，实测硬盘仅写入 ~1 GB，不会狂写 SSD），重启后 Commit Limit 升至 `62–78 GB` 彻底消除红线。
 
 
