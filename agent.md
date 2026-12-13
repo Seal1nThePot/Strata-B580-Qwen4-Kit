@@ -99,4 +99,36 @@
 | `0.1.79` 补丁+去冗余 + 终极五开关 | `1101.9 tok/s` | `72.6 / 78.1 tok/s` (+33%) | `13 s` |
 | `0.1.74` 本地自定义版（现役） | `1011.6 tok/s` | **`85.7 / 86.6 tok/s`** | `13 s` |
 
-> **选型结论**：短上下文原生吞吐上，精简打补丁+五开关的 `0.1.79` 已以 `18.75 ms/window (138.3 tok/s)` 全面反超 `0.1.74` (`21.56 ms, 126.7 tok/s`)；但在 7K+ 长上下文 `server.py` 场景下，`0.1.74` 在 Decode 上仍保持约 `8.5 tok/s` 优势，而 `0.1.79` 在 Prefill 更快（端到端总耗时同为 `13 s`）。日常长对话优先留用 `0.1.74`，如需 `0.1.79` 新特性则务必套用本仓库补丁与上述五项环境变量。
+> **选型结论（已由第 5 节进一步刷新）**：通过第 5 节的 `--kv-resident 32768 --kv int8` + `--mtp-q4 all` + `--prefill auto` + `--vram-reserve-mib 640` + `--short-read 256` 组合，`0.1.79` 精简补丁版已在 **4K → 400K 全上下文区间**全面反超 `0.1.74`。
+
+---
+
+## 五、512K 流式 KV（`--kv int8`）极限调优与 4K–400K 全曲线实测
+
+基于 `0.1.79` 补丁+去冗余专版（`patches/0.1.79-bmg-g21-lean.patch`），我们在 Intel Arc B580 (12 GB) + Ryzen 9 9900X + 48 GB DDR5（Windows 11）上完成了 512K 上下文槽位流式 KV 与长输入 Prefill/Decode 极限调优，完整结果见 [`docs/b580-512k-benchmark-4k-400k.svg`](docs/b580-512k-benchmark-4k-400k.svg) 与 [`docs/bench-512k-curve-native.json`](docs/bench-512k-curve-native.json)。
+
+### 1. 终极满血参数组合（纯 `--kv int8`，不动 KV 精度）
+- **核心启动参数**：
+  - `--max-context 524288 --kv-resident 32768 --kv int8`：将完整 512K INT8 KV 置于 pinned RAM（`5.16 GiB`；若日常只用 `--max-context 262152` 仅占 `2.58 GiB`），显存仅锁死 32K 活跃窗口，把腾出的 ~2+ GiB 显存全部让给 Expert Cache。
+  - `--vram-reserve-mib 640`：由于 `--kv-resident 32768` 已锁死 KV 显存不再增长，将预留从 `1152` 降至 `640` 可再挤出 ~280 个专家槽位，使常驻槽位达到 **`3,745–3,748` slots（6.64 GiB VRAM，仍留 `574 MiB` 安全余量）**，Expert 命中率稳定 **`95.5%–96.4%`**。
+  - `--mtp-q4 all --spec 3 --suffix-draft 3`：**本次最大提速杠杆**。4-bit 压缩 MTP 草稿层与输出头，32K 英文长思考每轮接受数从 `2.08` 飙升至 **`2.76 tok/round`（~79% 命中率）**，Decode 直接从 `87.7` 暴涨至 **`114.3–115.0 tok/s`**（`--spec 4 --mtp-q4 all` 在 32K 英文思考最高可达 **`117.37 tok/s`**，但 `--spec 3` 在多轮短回复下最稳）。
+  - `--prefill auto`（自动借用 1,574 槽位跑 `8192` chunk）：24K–32K Prefill 从 `2048` chunk 的 `1,126 tok/s` 暴涨至 **`1,755–1,793 tok/s`**（+55%）；128K 以上若改为 `--prefill auto:16384` 可再将 128K Prefill 从 `1,383.5` 提至 **`1,456.8 tok/s`（+5.3%）**。
+  - `--short-read 256`：让 ≤256 tokens 的多轮追问/短工具输出直接走 decode window 读入，跳过“借用 1,575 槽位 + ~450 ms 回填”的重型 prefill 路径，80-token 增量 TTFT 从 ~900 ms 砍半至 **`427–458 ms`**。
+- **核心环境变量**：
+  - `STRATA_SYCL_VMM=0`、`STRATA_HOST_UNCACHED=0`
+  - `STRATA_MMVQ_KREG=1`、`STRATA_GR_FUSED=1`、`STRATA_IQ_DECODE_FAST=1`
+  - `STRATA_QSA_SCORES_TRANSPOSED=1`、`STRATA_QSA_TOPK_SCAN=1`（24K+ 省 35% QSA scores+topk 开销）
+  - `STRATA_SYCL_EXPERT_USM=1`、`STRATA_SYCL_EXPERT_REFILL_ASYNC=1`
+  - `STRATA_CACHE_BIAS=0.55`、`STRATA_CACHE_BIAS_MIN_RANK=4`
+- **系统级优化：Windows 2 MB Large Pages (`SeLockMemoryPrivilege`)**：
+  - 给当前用户授予“锁定内存页”权限并重启后，消除 `VirtualAlloc error 1314`，`18.16 GiB` 模型 Expert Arena 走 2 MB 物理大页，页表项减少 512 倍，防止长时间后台挂机被 Windows 换出到页面文件。
+
+### 2. 服务端 `vram_fit.py` 误降级避坑补丁（`patches/0.2.30-vram-fit-user-prefill.patch`）
+- 上游 `0.2.30` 的 `terminal/strata_control/vram_fit.py`（L310）默认写死 `prefill_fixed=not str(pf).startswith("auto")`，在 12 GB B580 跑 256K/512K 时会误判显存不足并将 `--prefill auto` 强行降级为 `chunks of 256`（导致 API Prefill 暴跌 7 倍至 `241 tok/s`）。
+- 修复：应用 `patches/0.2.30-vram-fit-user-prefill.patch`（允许 `user_args` 锁定 `--prefill`），并在 JSON 配置中加入 `"user_args": ["--vram-reserve-mib", "640", "--kv-resident", "32768", "--prefill", "auto"]`。实测修复后通过 `server.py` HTTP API 即可满血跑出 **`1,793.1 tok/s` Prefill** 与 **`101.2 tok/s` 峰值 Decode**。
+
+### 3. 实测负优化项（请勿开启）
+- **`STRATA_PROMPT_ATTN_UNION=1`**：在 24K（`1348 → 1321`）与 128K（`1456.8 → 1345.7 tok/s`）均实测变慢，保持关闭。
+- **`--lookup-chain 2` + `--spec 5/6`**：显著拉长单轮 verify 窗口（`32–36 ms/rd`），英文思考 Decode 暴跌至 `57–68 tok/s`，保持关闭。
+- **`--kv-grow`（Windows WDDM）**：强制依赖 `STRATA_SYCL_VMM=1`，在 Windows 下额外付出 `+3.6 ms/window` 惩罚；Windows 单卡 12 GB 优先用 `--kv-resident 32768` + `STRATA_SYCL_VMM=0`。
+
