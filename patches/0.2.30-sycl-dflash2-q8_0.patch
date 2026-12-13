@@ -1,0 +1,155 @@
+﻿diff --git a/engine/sycl/src/kernels/cuda/dflash2.dp.cpp b/engine/sycl/src/kernels/cuda/dflash2.dp.cpp
+index 7fe550e..e39458b 100644
+--- a/engine/sycl/src/kernels/cuda/dflash2.dp.cpp
++++ b/engine/sycl/src/kernels/cuda/dflash2.dp.cpp
+@@ -737,6 +737,95 @@ void gemm4p_nc(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const floa
+     }
+ }
+ 
++// Q8_0 SIMD16 pair kernel: mirrors gemm4p_launch with tiled int8 weights (4096 B / 8-row 512-col step)
++template <int R, int NC, int PAIRS, int UNR>
++void gemm8p_launch(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const float* xd, int n_in, int rows) {
++    constexpr int SUBS = 8 / R;
++    const size_t pairs = (size_t) (rows / 8) * SUBS;
++    q->submit([&](sycl::handler& hd) {
++        sycl::local_accessor<float, 1> slm((size_t) PAIRS * R * NC * 16, hd);
++        hd.parallel_for(sycl::nd_range<1>((pairs / PAIRS) * PAIRS * 32, PAIRS * 32), [=](nd_item<1> it) DF2_SG16 {
++            const sycl::sub_group sg = it.get_sub_group();
++            const int l16 = (int) sg.get_local_linear_id();
++            const int sgi = (int) (it.get_local_id(0) >> 4);
++            const int pair = sgi >> 1, half = sgi & 1;
++            const int lane = half * 16 + l16;
++            const size_t gp = it.get_group(0) * PAIRS + pair;
++            const int row_g = (int) (gp / SUBS) * 8, sub = (int) (gp % SUBS);
++            const Df2Seg sgm = df2_pick(segs, row_g);
++            const int row0 = row_g - sgm.row0;
++            const int nb = n_in / 32, steps = nb / 16;
++            const sycl::int4* wq = reinterpret_cast<const sycl::int4*>(sgm.q + (size_t) row0 * n_in) + lane + sub * R * 32;
++            const sycl::half* wd = sgm.d + (size_t) row0 * nb + (lane >> 1) + sub * R * 16;
++            const sycl::int4* xv = reinterpret_cast<const sycl::int4*>(xq) + lane;
++            float acc[R][NC];
++#pragma unroll
++            for (int r = 0; r < R; ++r)
++#pragma unroll
++                for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
++#pragma unroll UNR
++            for (int st = 0; st < steps; ++st) {
++                sycl::int4 w[R];
++                float dw[R];
++#pragma unroll
++                for (int r = 0; r < R; ++r) {
++                    w[r] = wq[(size_t) st * 256 + r * 32];
++                    dw[r] = (float) wd[(size_t) st * 128 + r * 16];
++                }
++                float xs[NC];
++#pragma unroll
++                for (int c = 0; c < NC; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
++#pragma unroll
++                for (int c = 0; c < NC; ++c) {
++                    const sycl::int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
++#pragma unroll
++                    for (int r = 0; r < R; ++r) {
++                        int isum = STRATA_DP4A(w[r].x(), x.x(), 0);
++                        isum = STRATA_DP4A(w[r].y(), x.y(), isum);
++                        isum = STRATA_DP4A(w[r].z(), x.z(), isum);
++                        isum = STRATA_DP4A(w[r].w(), x.w(), isum);
++                        acc[r][c] = sycl::fma(dw[r] * xs[c], (float) isum, acc[r][c]);
++                    }
++                }
++            }
++            if (half == 1) {
++#pragma unroll
++                for (int r = 0; r < R; ++r)
++#pragma unroll
++                    for (int c = 0; c < NC; ++c) slm[((pair * R + r) * NC + c) * 16 + l16] = acc[r][c];
++            }
++            sycl::group_barrier(it.get_group());
++            if (half == 0) {
++#pragma unroll
++                for (int r = 0; r < R; ++r)
++#pragma unroll
++                    for (int c = 0; c < NC; ++c) {
++                        float v = acc[r][c] + slm[((pair * R + r) * NC + c) * 16 + l16];
++                        v += xorf(sg, v, 8);
++                        v += xorf(sg, v, 4);
++                        v += xorf(sg, v, 2);
++                        v += xorf(sg, v, 1);
++                        if (l16 == 0) sgm.y[(size_t) c * sgm.n_out + row0 + sub * R + r] = v;
++                    }
++            }
++        });
++    });
++}
++
++template <int R, int PAIRS, int UNR>
++void gemm8p_nc(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const float* xd, int n_in, int rows, int ncols) {
++    switch (ncols) {
++        case 1: gemm8p_launch<R, 1, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++        case 2: gemm8p_launch<R, 2, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++        case 3: gemm8p_launch<R, 3, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++        case 4: gemm8p_launch<R, 4, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++        case 5: gemm8p_launch<R, 5, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++        case 6: gemm8p_launch<R, 6, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++        case 7: gemm8p_launch<R, 7, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++        default: gemm8p_launch<R, 8, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++    }
++}
++
+ // ---- planar quantization / norm kernels
+ void quant_rows_launch(sycl::queue* q, const float* x, int K, int ncols, int8_t* xq, float* xd) {
+     q->parallel_for(sycl::nd_range<2>({(size_t) ncols, (size_t) ((K / 32 + 7) / 8) * 256}, {1, 256}), [=](nd_item<2> it) DF2_SG32 {
+@@ -759,11 +848,13 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
+         const int nc = std::min(8, ncols - c0);
+         Df2Segs segs;
+         int rows = 0;
++        const bool is_q4 = mats[0].q4;
+         for (int i = 0; i < n; ++i) {
+             if (mats[i].n_out % 16 != 0) throw std::invalid_argument("df2_gemm: n_out must be a multiple of 16");
+-            if (!mats[i].q4) throw std::invalid_argument("df2_gemm: the SYCL drafter runs the Q4_0 pack only");
++            if (mats[i].q4 != is_q4) throw std::invalid_argument("df2_gemm: mixed Q4_0 and Q8_0 matrices in one launch");
+             const int8_t* qw = static_cast<const int8_t*>(mats[i].w);
+-            segs.s[i] = Df2Seg{qw, reinterpret_cast<const sycl::half*>(qw + (size_t) mats[i].n_out * n_in / 2),
++            const size_t q_bytes = is_q4 ? ((size_t) mats[i].n_out * n_in / 2) : ((size_t) mats[i].n_out * n_in);
++            segs.s[i] = Df2Seg{qw, reinterpret_cast<const sycl::half*>(qw + q_bytes),
+                                mats[i].y + (size_t) c0 * mats[i].n_out, mats[i].n_out, rows};
+             rows += mats[i].n_out;
+         }
+@@ -771,6 +862,11 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
+         const int8_t* xqp = static_cast<const int8_t*>(xq) + (size_t) c0 * n_in;
+         const float* xdp = xd + (size_t) c0 * (n_in / 32);
+         sycl::queue* q = strata::q_of(stream);
++        if (!is_q4) {
++            if (rows <= 1024) gemm8p_nc<1, 2, 2>(q, segs, xqp, xdp, n_in, rows, nc);
++            else              gemm8p_nc<2, 2, 2>(q, segs, xqp, xdp, n_in, rows, nc);
++            continue;
++        }
+         static const int env_v = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();
+         const int v = g_gemm_variant != 0 ? g_gemm_variant : env_v != 0 ? env_v : DF2_Q4_AUTO(rows);
+         switch (v) {   // the ids are the CUDA file's (W warps a block, R rows a warp)
+@@ -999,8 +1095,24 @@ void df2_q4_tile(const void* blocks_, void* qs_, void* dpl_, int n_in, int64_t c
+     });
+ }
+ 
+-void df2_q8_tile(const void*, void*, void*, int, int64_t, void*) {
+-    throw std::invalid_argument("df2_q8_tile: the SYCL drafter runs the Q4_0 pack only");
++void df2_q8_tile(const void* blocks_, void* qs_, void* dpl_, int n_in, int64_t count, void* stream) {
++    const uint8_t* blocks = static_cast<const uint8_t*>(blocks_);
++    int8_t* qs = static_cast<int8_t*>(qs_);
++    uint16_t* dpl = static_cast<uint16_t*>(dpl_);
++    strata::q_of(stream)->parallel_for(sycl::nd_range<1>((size_t) ((count + 255) / 256) * 256, 256), [=](nd_item<1> it) {
++        const int64_t b = (int64_t) it.get_global_id(0);
++        if (b >= count) return;
++        const int nb = n_in / 32;
++        const int64_t row = b / nb;
++        const int blk = (int) (b % nb);
++        const int64_t g = row / 8;
++        const int r = (int) (row % 8), st = blk / 16, bi = blk % 16;
++        const uint8_t* src = blocks + b * 34;
++        dpl[(g * 8 * nb) + (int64_t) st * 128 + r * 16 + bi] = (uint16_t) src[0] | ((uint16_t) src[1] << 8);
++        int8_t* o = qs + g * 8 * (int64_t) n_in + (int64_t) st * 4096 + r * 512 + bi * 32;
++        #pragma unroll
++        for (int i = 0; i < 32; ++i) o[i] = (int8_t) src[2 + i];
++    });
+ }
+ 
+ // ---- top-16

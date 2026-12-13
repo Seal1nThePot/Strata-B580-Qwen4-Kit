@@ -132,3 +132,26 @@
 - **`--lookup-chain 2` + `--spec 5/6`**：显著拉长单轮 verify 窗口（`32–36 ms/rd`），英文思考 Decode 暴跌至 `57–68 tok/s`，保持关闭。
 - **`--kv-grow`（Windows WDDM）**：强制依赖 `STRATA_SYCL_VMM=1`，在 Windows 下额外付出 `+3.6 ms/window` 惩罚；Windows 单卡 12 GB 优先用 `--kv-resident 32768` + `STRATA_SYCL_VMM=0`。
 
+---
+
+## 六、DFlash2 深度调优、手写 SYCL `Q8_0` 内核与桌面内存防锁死
+
+### 1. 纯 DFlash2 替代 MTP + 参数甜点（`--spec 7 --suffix-draft 8 --draft-conf 0.40`）
+- **不要同时开 `--draft dflash2` 和 `--mtp`**：MTP 仅作 fallback 不叠加加速，反而浪费 ~160 MiB 显存（少 ~200 专家槽位）。纯 DFlash2 可把常驻专家槽位拉到 `3,951`（Q4_0）/ `3,880`（Q8_0）。
+- **11 组控制变量 A/B 结论**（[`docs/bench-dflash2-ab.json`](docs/bench-dflash2-ab.json)、[`docs/bench-dflash2-ab-part2.json`](docs/bench-dflash2-ab-part2.json)）：
+  - **`--spec 7` 是黄金甜点**：正好匹配 DFlash2 `block_size = 8` 去掉当前 token 后的 7 个草稿槽；`--spec 4/5` 吃不满（`111–113 tok/s`），`--spec 8` 超出 block 拉高单步耗时（`113.5 tok/s`）。
+  - **`--suffix-draft 8` 零显存白嫖**：代码重构与重复结构场景接受率直涨 `+2.5% ~ +5.1%`，HTTP 实战代码重构轮最高 **`142.9 tok/s`**。
+  - **`--draft-conf 0.40` 为唯一最优平衡点**：调低（`0.30/0.35`）拖慢英文自由推理，调高（`0.50`）砍掉过多草稿导致均速跌至 `107.8 tok/s`。
+
+### 2. SYCL `Q8_0` DFlash2 内核补丁（`patches/0.2.30-sycl-dflash2-q8_0.patch`）
+- 上游 SYCL 后端（`engine/sycl/src/kernels/cuda/dflash2.dp.cpp`）原生仅实现 `Q4_0` 路径，加载 `Q8_0` pack 会直接报错 `df2_q8_tile: the SYCL drafter runs the Q4_0 pack only`。
+- 我们在 `dflash2.dp.cpp` 中补齐了：
+  1. `df2_q8_tile`：将 34 字节 GGML `Q8_0` block（2B fp16 scale + 32B int8）重排为与 CUDA 一致的 8-row × 512-col 分块 `qs` 平面（4096 B/step）与 `d` 平面。
+  2. `gemm8p_launch` / `gemm8p_nc`：对称于 `gemm4p_launch` 的 SIMD16 pair 内核，直接按 `sycl::int4` 加载 16 字节 int8 权重执行 4 次 `STRATA_DP4A`，免去 Q4_0 的位运算解包。
+- **实测收益**（[`docs/bench-dflash2-q8-vs-q4.json`](docs/bench-dflash2-q8-vs-q4.json)）：仅多占 `153 MiB` 显存（`-71` 槽位，`3,951 → 3,880`），3 轮综合 Decode 从 `120.01` 飙升至 **`125.14 tok/s`（+5.13 tok/s）**，总接受率 `74.3% → 77.4%`（英文推理 `+5.9%`），`tok/rd` 从 `2.85 → 3.30`。
+
+### 3. 48 GB 桌面机防内存锁死：`STRATA_NO_LARGEPAGES=1`
+- 开启 Windows `SeLockMemoryPrivilege` 后，`strata.exe` 会用 2 MB Large Pages 把 `18.6 GiB` 专家池物理锁死在 RAM（不可分页），叠加 WDDM 显存镜像与 256K 流式 KV 后，48 GB 机器日常总内存会顶到 `44.1 / 45.7 GB`（96%），导致其他软件卡顿或撞 Commit 上限。
+- **解法**：在日常生产配置 `env` 中加入 `"STRATA_NO_LARGEPAGES": "1"`（保留系统大页权限供压测随时启用）。实测 `Q4_0` 开大页 `119.72 tok/s` vs 关大页 `120.01 tok/s`，**零掉速**且恢复 Windows 正常分页能力。
+
+

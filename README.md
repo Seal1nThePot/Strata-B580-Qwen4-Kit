@@ -25,6 +25,18 @@
 
 - **100 倍上下文（4K → 400K）**：单轮步进仅从 `22.2 ms` 增至 `29.6 ms`，综合 Decode 仍稳在 **`84.1 tok/s`**（仅下降 `-23%`），8 / 8 全档位针海 100% 精准命中；原始实测 JSON 见 [`docs/bench-512k-curve-native.json`](docs/bench-512k-curve-native.json)，补丁与深度调优细节见 [`agent.md`](agent.md) 与 [`patches/`](patches/)。
 
+### 进阶加速：手写 SYCL `Q8_0` DFlash2 内核（8K 代码库 3 轮实测 · `125.14 tok/s`）
+
+> 上游 Strata SYCL 后端原生仅支持 `Q4_0` DFlash2 pack；本仓库新增补丁 [`patches/0.2.30-sycl-dflash2-q8_0.patch`](patches/0.2.30-sycl-dflash2-q8_0.patch)，补齐 `df2_q8_tile` 与 SIMD16 pair `gemm8p_launch` 内核（`STRATA_DP4A`），全程锁定 `--kv int8 --kv-resident 32768` + `STRATA_NO_LARGEPAGES=1`（防止 48 GB 桌面内存锁死）：
+
+| DFlash2 组合 | 专家槽位 | **3 轮综合 Decode** | **总接受率** | tok/rd | 英文 (t=0.45) | 代码 (t=0.45) | 确定性 (t=0) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `Q4_0` 基线 (`--spec 6 --suffix-draft 3`) | 3,951 | 118.02 tok/s | 69.2% | 2.79 | 110.5 | 128.5 | 116.0 |
+| `Q4_0` 调优 (`--spec 7 --suffix-draft 8`) | 3,951 | 120.01 tok/s | 74.3% | 2.85 | 111.4 | 127.0 | 123.8 |
+| **`Q8_0` 补丁 (`--spec 7 --suffix-draft 8`)** | **3,880** | **125.14 tok/s (+5.13)** | **77.4% (+3.1%)** | **3.30** | **114.5 (74.5%)** | **134.6 (80.8%)** | **129.2 (76.4%)** |
+
+- **HTTP 生产接口实战代码重构**：在 `8095` 上连续 3 轮写代码/重构/单测（2,049 tok），平均 **`124.4 tok/s`**，代码重构轮峰值 **`142.9 tok/s`**（接受率 `78.5%`）。原始数据见 [`docs/bench-dflash2-q8-vs-q4.json`](docs/bench-dflash2-q8-vs-q4.json)。
+
 ### 历史基线：`0.1.74` 各量化档位对照（176K 上下文）
 
 > 开启新版 2026-12-07 MTP 投机采样（`iq4_nl`, `--spec 3 --suffix-draft 3`）+ `--prefill 2048` 显存置换优化 + B580 Xe2 XMX/DPAS 原生加速（176K 超长上下文实测）：
