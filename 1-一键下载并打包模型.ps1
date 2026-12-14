@@ -152,7 +152,7 @@ $argsList = @(
     "--pcie-frac", "0",
     "--pack", $PackDir,
     "--native", $trunk,
-    "--vram-reserve-mib", "640"
+    "--vram-reserve-mib", "512"
 )
 if (Test-Path $MtpDir) {
     $argsList += @("--mtp", $MtpDir, "--spec", "3", "--suffix-draft", "3")
@@ -169,7 +169,7 @@ $cfgObj = [ordered]@{
     exe = $exePath
     cwd = $ModelsDir
     user_args = @(
-        "--vram-reserve-mib", "640",
+        "--vram-reserve-mib", "512",
         "--kv-resident", "32768",
         "--prefill", "auto"
     )
@@ -185,8 +185,9 @@ $cfgObj = [ordered]@{
         STRATA_QSA_TOPK_SCAN = "1"
         STRATA_VERIFY_STEPPED = "0"
         STRATA_SH_STREAM = "0"
-        STRATA_VERIFY_PIPE = "0"
+        STRATA_VERIFY_PIPE = "1"
         STRATA_VERIFY_SPLIT = "0"
+        STRATA_DF2_LOOKUP_SKIP = "4"
         STRATA_RING_TIMEOUT_S = "10"
         STRATA_SYCL_EXPERT_USM = "1"
         STRATA_SYCL_EXPERT_REFILL_ASYNC = "1"
@@ -202,6 +203,13 @@ $cfgObj = [ordered]@{
     drafting_passthrough = $true
     parallel = 1
     reasoning_effort = "high"
+    reasoning_adaptive_budget = [ordered]@{
+        initial = 1536
+        step = 1024
+        max = 262152
+        tool_success_max = 1280
+        max_rechecks = 4
+    }
     reasoning_temp_anneal = [ordered]@{
         start = 0.75
         mid = 0.65
@@ -210,12 +218,10 @@ $cfgObj = [ordered]@{
         end_tokens = 1024
         cycle_tokens = 0
         random_stage_ranges = @(
-            @(0.45, 0.55),
             @(0.7, 0.8),
             @(0.6, 0.7),
             @(0.55, 0.65)
         )
-        first_step_range = @(256, 384)
         random_step_range = @(512, 1024)
         explore_every_tokens = 8000
         explore_temp_range = @(0.7, 0.8)
@@ -232,7 +238,11 @@ $cfgObj = [ordered]@{
         presence_penalty = 0.0
         penalty_last_n = 16
     }
+    qwen4_session_mode = "normal"
+    kv_disk_slots = 5
+    kv_disk_min_tokens = 8192
     trim_ws_threshold_gib = $(if ($totalRam -ge 60) { 0 } else { 22 })
+    trim_ws_idle_s = 60
     lazy_load = $false
     idle_unload_s = 0
 }

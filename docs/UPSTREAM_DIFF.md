@@ -17,11 +17,12 @@
 | [`patches/0.2.30-vram-fit-user-prefill.patch`](../patches/0.2.30-vram-fit-user-prefill.patch) | `terminal/strata_control/vram_fit.py` | 修复 `server.py` 经由 `vram_fit` 在 12 GB B580 跑 256K/512K 时误将 `--prefill auto` 降级为 `chunks of 256`（导致 Prefill 暴跌 7 倍）的问题，允许 `user_args` 显式锁定 `--prefill auto`。 |
 | [`patches/0.1.79-live-temp-switch.patch`](../patches/0.1.79-live-temp-switch.patch) | `engine/sycl/src/program/generate.cpp` | 新增后台 stdin 指令 **`TEMP <float>`** 与 `READY <ctx> stop temp` 能力声明，在每轮 decode 顶部零开销热更新采样温度（无需 stop+resume 停顿 `~1.5 s`），长思考端到端提速 `+11%`。 |
 
-> **服务端增强（`terminal/serve/server.py`）**：
+> **服务端增强（`terminal/serve/server.py` + `terminal/serve/qwen4_session.py`）**：
 > - 自动识别引擎 `READY ... temp` 能力并启用 **Live `TEMP` 零停顿热切换**（旧版引擎自动回退到 stop+resume）。
-> - 支持思考温度分段随机退火 + **首段低温快速通道**（`first_step_range: [256, 384]` 配 `[0.45, 0.55]`，自动加速短思考/工具调用，超首段自动抬温 `[0.7, 0.8]` 深度探索，每 `8000` tok 插入探索块）。
+> - 支持思考温度分段随机退火（默认 `[[0.7, 0.8], [0.6, 0.7], [0.55, 0.65]]`，每 `8000` tok 插入探索块，可选 `first_step_range` 首段低温）。
 > - 修复非思考请求（`thinking=False`）未显式传温度时跳过 `answer_temp_range` 的 bug。
-> - 新增 Windows 空闲工作集修剪（`trim_ws_threshold_gib`，空闲 5 秒且 `WS` 超阈值时调用 `SetProcessWorkingSetSize(-1, -1)` 释放膨胀的 `mmap` 文件缓存）。
+> - 新增 **多槽本地硬盘 KV 缓存（`MultiSlotCache`，`kv_disk_slots: 5`、`kv_disk_min_tokens: 8192`）**：单对话连续运行 0 写盘开销；切对话自动落盘当前长对话并按最长公共前缀 `2–4 s` 恢复目标对话，消灭多长对话切换的 `20–90 s` 冷 Prefill，且 0 额外内存占用。
+> - 新增 Windows 空闲工作集修剪（`trim_ws_threshold_gib: 22`、`trim_ws_idle_s: 60`），连续工作全程热态，空闲 60 秒且 `WS` 超阈值时自动调用 `SetProcessWorkingSetSize(-1, -1)` 释放冷页。
 
 ---
 
@@ -75,7 +76,8 @@ cmd /c "H:\Qwen4-35B-A3B\.runtime\strata-0.2.30-bmg-g21\build-bmg-g21-patched.cm
 
 除上述 C++/Python 补丁外，本地生产配置（`strata-mtp-pi-256k.json`）相对上游默认值的关键定制：
 - **常驻 GPU 策略**：`"lazy_load": false`、`"idle_unload_s": 0`、`vram_elastic` 关闭（不自动卸到内存；手动卸载时连同进程一并彻底释放显存与内存）。
-- **48 GB 桌面机内存防锁死**：`"STRATA_NO_LARGEPAGES": "1"` + `"STRATA_RESIDENT_PIN": "0"`（实测零掉速，避免专家池锁死不可分页 WDDM 共享内存，搭配 `"trim_ws_threshold_gib": 22` 空闲自动修剪 `mmap` 缓存膨胀）。
-- **强制 `--kv int8` + `--kv-resident 32768` + `--prompt-cache 1`**：256K 完整 INT8 KV，显存锁死 32K 窗口，把 12 GB 显存最大限度留给专家缓存。
+- **48 GB 桌面机内存防锁死**：`"STRATA_NO_LARGEPAGES": "1"` + `"STRATA_RESIDENT_PIN": "0"`（实测零掉速，避免专家池锁死不可分页 WDDM 共享内存，搭配 `"trim_ws_threshold_gib": 22` + `"trim_ws_idle_s": 60` 空闲自动修剪冷页）。
+- **强制 `--kv int8` + `--kv-resident 32768` + `--prompt-cache 1` + `--vram-reserve-mib 512`**：256K 完整 INT8 KV，显存锁死 32K 窗口，把 12 GB 显存最大限度留给专家缓存，并配合多槽硬盘 KV 缓存（`kv_disk_slots: 5`）实现多长对话秒切。
 - **BIOS 开启 AVX-512（Ryzen 9000 等平台）**：实测 CPU 回退专家提速约 `+38%`（86.9 → 119.9 tok/s）。
-- **纯 DFlash2 Q8_0 甜点**：`--draft dflash2 --draft-tap block-input --draft-conf 0.40 --spec 7 --suffix-draft 8`（不叠加 `--mtp`）。
+- **纯 DFlash2 `Q4_0-causal` 甜点（推荐 `nxtlvltech/DBlaze-FT-Qwen4-35B-A3B` 重训版打包为 `--q4_0`）**：`--draft dflash2 --draft-tap block-input --draft-conf 0.40 --spec 7 --suffix-draft 8` + `STRATA_VERIFY_PIPE=1` + `STRATA_DF2_LOOKUP_SKIP=4`（比 `Q8_0` 省 `128 MiB` VRAM 多塞 ~70 个热专家槽、Prefill `+8.4%`、Decode 实测提升 `+3.6% ~ +19.6%`；不叠加 `--mtp`）。
+- **收紧自适应思考预算**：`reasoning_adaptive_budget` 设为 `initial: 1536`、`tool_success_max: 1280`（`max: 262152` 保留），减少简单工具返回时的冗余思考，显著缩短端到端 Agent 任务总耗时。

@@ -4813,10 +4813,12 @@ class Service:
         if t is not None:
             t.cancel()
 
-    def _schedule_ws_trim(self, delay_s: float = 5.0) -> None:
+    def _schedule_ws_trim(self, delay_s: float | None = None) -> None:
         thresh = getattr(self, "trim_ws_threshold_gib", 0.0)
         if thresh <= 0 or os.name != "nt":
             return
+        if delay_s is None:
+            delay_s = float(getattr(self, "trim_ws_idle_s", 60.0))
         def _fire():
             with self._trim_lock:
                 self._trim_timer = None
@@ -6933,6 +6935,9 @@ class Service:
                         if emb and self.inkling:
                             self.engine.picture_allow_s = float(getattr(self.embeddings, "inkling_allow", 0.0) or 0.0)   # #7043 (read once by generate)
                         if self.qwen_session is not None:
+                            if (pass_n == 1 and not emb and not getattr(self.engine, "batch", 0)
+                                    and getattr(self.qwen_session, "multi", None) is not None):
+                                self.qwen_session.multi.prepare_for_prompt(self.engine, prompt)
                             self.qwen_session.dirty = True
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
@@ -7494,6 +7499,9 @@ class Service:
                             if os.environ.get("STRATA_DEBUG") and raw_ids:
                                 print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
                                 print(f"[strata] raw ids: {list(raw_ids)}", flush=True)
+                        if (self.qwen_session is not None and not emb and not getattr(self.engine, "batch", 0)
+                                and getattr(self.qwen_session, "multi", None) is not None and not cancel.is_set()):
+                            self.qwen_session.multi.note_completed(ids, raw_ids)
                         st["busy"] = False
                         st.pop("tail", None)                     # #212: the answer's end is not kept once it is done
                         st.pop("tool", None)
@@ -10997,9 +11005,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
     trim_ws = float(cfg.get("trim_ws_threshold_gib") or 0)
+    trim_ws_idle = float(cfg.get("trim_ws_idle_s") or 60.0)
     if trim_ws > 0:
         svc.trim_ws_threshold_gib = trim_ws
-        print(f"[strata] idle working-set trim: threshold {trim_ws:g} GiB (after 5 s idle)", flush=True)
+        svc.trim_ws_idle_s = trim_ws_idle
+        print(f"[strata] idle working-set trim: threshold {trim_ws:g} GiB (after {trim_ws_idle:g} s idle)", flush=True)
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group
@@ -11048,8 +11058,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
     if "qwen4_session_mode" in cfg:
-        from serve.qwen4_session import Session
-        svc.enable_qwen_session(Session(cfg["qwen4_session_mode"], a.port))
+        from serve.qwen4_session import MultiSlotCache, Session
+        sess = Session(cfg["qwen4_session_mode"], a.port)
+        kv_slots = int(cfg.get("kv_disk_slots") or 0)
+        if kv_slots > 0:
+            kv_min = int(cfg.get("kv_disk_min_tokens") or 8192)
+            sess.multi = MultiSlotCache(sess.folder, max_slots=kv_slots, min_tokens=kv_min)
+            print(f"[strata] multi-slot disk KV cache: up to {kv_slots} conversations (>= {kv_min} tokens)", flush=True)
+        svc.enable_qwen_session(sess)
     httpd = serve(svc, host=a.host, port=a.port)
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     svc.start_idle_unload()
