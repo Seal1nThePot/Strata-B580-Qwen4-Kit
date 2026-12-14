@@ -146,7 +146,7 @@ $argsList = @(
     "--kv", "int8",
     "--kv-resident", "32768",
     "--max-context", $defaultCtx,
-    "--prompt-cache", "3",
+    "--prompt-cache", "1",
     "--prompt-cache-tail",
     "--short-read", "256",
     "--pcie-frac", "0",
@@ -193,6 +193,7 @@ $cfgObj = [ordered]@{
         STRATA_CACHE_BIAS = "0.55"
         STRATA_CACHE_BIAS_MIN_RANK = "4"
         STRATA_NO_LARGEPAGES = $(if ($totalRam -ge 60) { "0" } else { "1" })
+        STRATA_RESIDENT_PIN = $(if ($totalRam -ge 60) { "1" } else { "0" })
     }
     tokenizer = $tokDir
     model_name = "Qwen4-35B-A3B-Strata-B580"
@@ -201,6 +202,26 @@ $cfgObj = [ordered]@{
     drafting_passthrough = $true
     parallel = 1
     reasoning_effort = "high"
+    reasoning_temp_anneal = [ordered]@{
+        start = 0.75
+        mid = 0.65
+        end = 0.6
+        mid_tokens = 512
+        end_tokens = 1024
+        cycle_tokens = 0
+        random_stage_ranges = @(
+            @(0.45, 0.55),
+            @(0.7, 0.8),
+            @(0.6, 0.7),
+            @(0.55, 0.65)
+        )
+        first_step_range = @(256, 384)
+        random_step_range = @(512, 1024)
+        explore_every_tokens = 8000
+        explore_temp_range = @(0.7, 0.8)
+        answer_temp_range = @(0.4, 0.5)
+        answer_temp = 0.45
+    }
     fit_max_tokens = $true
     host = "127.0.0.1"
     port = 8095
@@ -211,6 +232,7 @@ $cfgObj = [ordered]@{
         presence_penalty = 0.0
         penalty_last_n = 16
     }
+    trim_ws_threshold_gib = $(if ($totalRam -ge 60) { 0 } else { 22 })
     lazy_load = $false
     idle_unload_s = 0
 }

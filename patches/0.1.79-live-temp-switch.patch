@@ -1,0 +1,64 @@
+diff --git a/engine/sycl/src/program/generate.cpp b/engine/sycl/src/program/generate.cpp
+index 501b4f7..3babc1a 100644
+--- a/engine/sycl/src/program/generate.cpp
++++ b/engine/sycl/src/program/generate.cpp
+@@ -10056,6 +10056,7 @@ int main(int argc, char **argv) try {
+         // EOF after QUIT used to lock a destroyed mutex (undefined behaviour; an abort on macOS).
+         struct StdinShared {
+             std::atomic<bool> stop_req{false};
++            std::atomic<float> live_temp{-1.0f};
+             std::mutex mu;
+             std::condition_variable cv;
+             std::deque<std::string> lines;
+@@ -10063,6 +10064,7 @@ int main(int argc, char **argv) try {
+         };
+         const auto in_shared = std::make_shared<StdinShared>();
+         std::atomic<bool>& stop_req = in_shared->stop_req;
++        std::atomic<float>& live_temp = in_shared->live_temp;
+         std::mutex& in_mu = in_shared->mu;
+         std::condition_variable& in_cv = in_shared->cv;
+         std::deque<std::string>& in_lines = in_shared->lines;
+@@ -10099,6 +10101,11 @@ int main(int argc, char **argv) try {
+             while (getline_fd(l)) {
+                 if (!l.empty() && l.back() == '\r') l.pop_back();
+                 if (l == "STOP") { st->stop_req.store(true); continue; }
++                if (l.rfind("TEMP ", 0) == 0) {
++                    const float t = (float) std::atof(l.c_str() + 5);
++                    if (std::isfinite(t) && t >= 0.0f) st->live_temp.store(t, std::memory_order_relaxed);
++                    continue;
++                }
+                 std::lock_guard<std::mutex> lk(st->mu);
+                 st->lines.push_back(l);
+                 st->cv.notify_one();
+@@ -10229,7 +10236,7 @@ int main(int argc, char **argv) try {
+                 }).detach();
+         }
+         strata::uc_probe("ready");
+-        std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
++        std::printf("READY %lld stop temp\n", (long long) o.max_context);   // "stop": STOP, "temp": live TEMP <float>
+         std::fflush(stdout);
+         std::string line;
+         int64_t rounds = 0;
+@@ -12282,6 +12289,7 @@ int main(int argc, char **argv) try {
+             req_sp.penalty_freq = req_penalty_freq;
+             req_sp.penalty_present = req_penalty_present;
+             req_sp.counter = 0;
++            live_temp.store(-1.0f, std::memory_order_relaxed);
+             ver.set_sampling(req_sp);
+             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
+             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+@@ -13394,6 +13402,14 @@ int main(int argc, char **argv) try {
+                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
+                     }
+                 }
++                const float lt = live_temp.exchange(-1.0f, std::memory_order_relaxed);
++                if (lt >= 0.0f) {
++                    req_sp.temperature = lt;
++                    req_sp.greedy = lt <= 0.0f;
++                    ver.set_sampling(req_sp);
++                    if (pipe) ver_b.set_sampling(req_sp);
++                    if (use_mtp) mtp.set_draft_sampling(req_sp);
++                }
+                 int T = draft_on ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
+                 {   // the window rule of this request's ACTIVE source (spec/window_rule.hpp)
+                     strata::spec::WindowRuleIn wr;

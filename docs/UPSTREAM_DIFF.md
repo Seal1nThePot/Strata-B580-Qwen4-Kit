@@ -6,15 +6,22 @@
 
 ---
 
-## 一、与上游的 7 个差异文件总览（`+259 / -13` 行）
+## 一、与上游的差异文件总览
 
-全部改动被拆分为 **3 个相互独立、互不冲突的补丁文件**，均保存在仓库 `patches/` 目录：
+全部引擎/控制层改动被拆分为 **4 个相互独立、互不冲突的补丁文件**，均保存在仓库 `patches/` 目录（另附 `terminal/serve/server.py` 服务端增强）：
 
 | 补丁文件 | 改动文件 | 改动目的与核心收益 |
 |---|---|---|
 | [`patches/0.1.79-bmg-g21-lean.patch`](../patches/0.1.79-bmg-g21-lean.patch) | `engine/sycl/CMakeLists.txt`<br>`engine/sycl/include/strata/core/verify.hpp`<br>`engine/sycl/src/core/verify.cpp`<br>`engine/sycl/include/strata/kernels/native_router.hpp`<br>`engine/sycl/src/kernels/cuda/native_router.dp.cpp` | 1. 精简 `bmg-g21` AOT 编译目标。<br>2. 优化 B580 `native_router` 的 `cache_bias` 路由内核（配合 `STRATA_CACHE_BIAS=0.55`、`STRATA_CACHE_BIAS_MIN_RANK=4`），降低 CPU 回退专家比例与 verify 窗口延迟。 |
 | [`patches/0.2.30-sycl-dflash2-q8_0.patch`](../patches/0.2.30-sycl-dflash2-q8_0.patch) | `engine/sycl/src/kernels/cuda/dflash2.dp.cpp` | 为 Intel SYCL 后端补齐 **`df2_q8_tile`** 与 SIMD16 pair **`gemm8p_launch` / `gemm8p_nc`**（`sycl::int4` + `STRATA_DP4A`），消除上游 `the SYCL drafter runs the Q4_0 pack only` 限制，使**同一个 `strata.exe` 自动兼容 `Q4_0` 和 `Q8_0` 两种 DFlash2 pack**（+5.13 tok/s、接受率 +3.1%）。 |
 | [`patches/0.2.30-vram-fit-user-prefill.patch`](../patches/0.2.30-vram-fit-user-prefill.patch) | `terminal/strata_control/vram_fit.py` | 修复 `server.py` 经由 `vram_fit` 在 12 GB B580 跑 256K/512K 时误将 `--prefill auto` 降级为 `chunks of 256`（导致 Prefill 暴跌 7 倍）的问题，允许 `user_args` 显式锁定 `--prefill auto`。 |
+| [`patches/0.1.79-live-temp-switch.patch`](../patches/0.1.79-live-temp-switch.patch) | `engine/sycl/src/program/generate.cpp` | 新增后台 stdin 指令 **`TEMP <float>`** 与 `READY <ctx> stop temp` 能力声明，在每轮 decode 顶部零开销热更新采样温度（无需 stop+resume 停顿 `~1.5 s`），长思考端到端提速 `+11%`。 |
+
+> **服务端增强（`terminal/serve/server.py`）**：
+> - 自动识别引擎 `READY ... temp` 能力并启用 **Live `TEMP` 零停顿热切换**（旧版引擎自动回退到 stop+resume）。
+> - 支持思考温度分段随机退火 + **首段低温快速通道**（`first_step_range: [256, 384]` 配 `[0.45, 0.55]`，自动加速短思考/工具调用，超首段自动抬温 `[0.7, 0.8]` 深度探索，每 `8000` tok 插入探索块）。
+> - 修复非思考请求（`thinking=False`）未显式传温度时跳过 `answer_temp_range` 的 bug。
+> - 新增 Windows 空闲工作集修剪（`trim_ws_threshold_gib`，空闲 5 秒且 `WS` 超阈值时调用 `SetProcessWorkingSetSize(-1, -1)` 释放膨胀的 `mmap` 文件缓存）。
 
 ---
 
@@ -44,6 +51,10 @@ git apply "$patchDir\0.2.30-sycl-dflash2-q8_0.patch"
 # 3. vram_fit --prefill auto 锁定补丁（若上游已修复则可跳过此补丁）
 git apply --check "$patchDir\0.2.30-vram-fit-user-prefill.patch"
 git apply "$patchDir\0.2.30-vram-fit-user-prefill.patch"
+
+# 4. 引擎运行期 Live TEMP 零停顿温度热切换补丁
+git apply --check "$patchDir\0.1.79-live-temp-switch.patch"
+git apply "$patchDir\0.1.79-live-temp-switch.patch"
 ```
 > 若某补丁因上游代码行号变化出现 `--check` 冲突，可使用 `git apply --3way <patch>` 自动三方合并，或按上表对应文件手动合入并重新导出补丁覆盖 `patches/`。
 
@@ -62,6 +73,7 @@ cmd /c "H:\Qwen4-35B-A3B\.runtime\strata-0.2.30-bmg-g21\build-bmg-g21-patched.cm
 
 除上述 C++/Python 补丁外，本地生产配置（`strata-mtp-pi-256k.json`）相对上游默认值的关键定制：
 - **常驻 GPU 策略**：`"lazy_load": false`、`"idle_unload_s": 0`、`vram_elastic` 关闭（不自动卸到内存；手动卸载时连同进程一并彻底释放显存与内存）。
-- **48 GB 桌面机内存防锁死**：`"STRATA_NO_LARGEPAGES": "1"`（实测零掉速，避免 18.6 GB 专家池被 2 MB Large Pages 锁死导致 96% 内存爆满）。
-- **强制 `--kv int8` + `--kv-resident 32768`**：256K 完整 INT8 KV 驻留 pinned RAM（2.58 GiB），显存锁死 32K 窗口，把 12 GB 显存最大限度留给专家缓存。
+- **48 GB 桌面机内存防锁死**：`"STRATA_NO_LARGEPAGES": "1"` + `"STRATA_RESIDENT_PIN": "0"`（实测零掉速，避免专家池锁死不可分页 WDDM 共享内存，搭配 `"trim_ws_threshold_gib": 22` 空闲自动修剪 `mmap` 缓存膨胀）。
+- **强制 `--kv int8` + `--kv-resident 32768` + `--prompt-cache 1`**：256K 完整 INT8 KV，显存锁死 32K 窗口，把 12 GB 显存最大限度留给专家缓存。
+- **BIOS 开启 AVX-512（Ryzen 9000 等平台）**：实测 CPU 回退专家提速约 `+38%`（86.9 → 119.9 tok/s）。
 - **纯 DFlash2 Q8_0 甜点**：`--draft dflash2 --draft-tap block-input --draft-conf 0.40 --spec 7 --suffix-draft 8`（不叠加 `--mtp`）。

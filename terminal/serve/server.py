@@ -43,6 +43,7 @@ import math
 import os
 import platform
 import queue
+import random
 import re
 import select
 import signal
@@ -898,6 +899,7 @@ class StrataEngine:
         self.max_context = int(args[args.index(ctx_flag) + 1]) if ctx_flag in args else 4096
         self.tail_role_token = inkling_dialect.tail_role_token_of(args)   # the engine's --tail-role-token (-1: none): where its prompt checkpoint sits (_slot_prefix)
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
+        self.can_temp = False           # the engine honours a TEMP <float> line mid-request (READY <ctx> ... temp)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
         self.last = {}
@@ -985,6 +987,7 @@ class StrataEngine:
                 f = line.split()
                 self.max_context = int(f[1])
                 self.can_stop = "stop" in f[2:]
+                self.can_temp = "temp" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
                 break
@@ -3159,6 +3162,70 @@ class StrataEngine:
         with self._exclusive_control():
             return self._session_file(action, path)
 
+    def set_temperature(self, temp: float) -> bool:
+        if not self.can_temp or self.proc is None or self.proc.stdin is None:
+            return False
+        try:
+            self.proc.stdin.write(f"TEMP {float(temp):.4f}\n")
+            self.proc.stdin.flush()
+            return True
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def trim_working_set(self, threshold_gib: float, min_interval_s: float = 30.0) -> bool:
+        """Trim idle Windows process working set (e.g. mmap file cache bloat) when WS exceeds threshold_gib."""
+        if os.name != "nt" or threshold_gib <= 0 or self.proc is None:
+            return False
+        now = time.time()
+        last = getattr(self, "_last_ws_trim", 0.0)
+        if now - last < min_interval_s:
+            return False
+        pid = getattr(self.proc, "pid", None)
+        if not pid:
+            return False
+        try:
+            import ctypes
+            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_uint32),
+                    ("PageFaultCount", ctypes.c_uint32),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+            k32 = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            h = k32.OpenProcess(0x0500, False, int(pid))  # PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION
+            if not h:
+                return False
+            try:
+                pmc = PROCESS_MEMORY_COUNTERS()
+                pmc.cb = ctypes.sizeof(pmc)
+                if not psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                    return False
+                before_gib = pmc.WorkingSetSize / (1024.0 ** 3)
+                if before_gib < threshold_gib:
+                    return False
+                ok = k32.SetProcessWorkingSetSize(h, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+                if not ok:
+                    return False
+                self._last_ws_trim = now
+                after_gib = before_gib
+                if psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                    after_gib = pmc.WorkingSetSize / (1024.0 ** 3)
+                print(f"[strata] trimmed engine working set: {before_gib:.2f} -> {after_gib:.2f} GiB "
+                      f"(threshold {threshold_gib:g} GiB)", flush=True)
+                return True
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return False
+
     def _session_file(self, action: str, path: str) -> dict:
         """Disk sessions: `SAVE <path>` / `RESTORE <path>` between requests (the caller holds the service FIFO).
         -> {"tokens", "bytes", "ms"}.  SessionRefused (kind, published) when the engine refused or failed the file and
@@ -4680,6 +4747,9 @@ class Service:
         # server's model); the next request after an unload starts the engine again
         self.idle_unload_s = 0
         self.min_free_vram_mib = 0
+        self.trim_ws_threshold_gib = 0.0
+        self._trim_timer = None
+        self._trim_lock = threading.Lock()
         self.before_load = None
         self.before_load_timeout_s = 120.0               # #1997: how long the before_load command may run
         self.before_load_ignore_failure = False          # #1997: load even when it fails, without a VRAM check
@@ -4735,6 +4805,35 @@ class Service:
             slots = conversation_slots(engine)
             self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
                 else PromptEncoder(tokenizer)
+
+    def _cancel_ws_trim(self) -> None:
+        with self._trim_lock:
+            t = self._trim_timer
+            self._trim_timer = None
+        if t is not None:
+            t.cancel()
+
+    def _schedule_ws_trim(self, delay_s: float = 5.0) -> None:
+        thresh = getattr(self, "trim_ws_threshold_gib", 0.0)
+        if thresh <= 0 or os.name != "nt":
+            return
+        def _fire():
+            with self._trim_lock:
+                self._trim_timer = None
+            with self.status_lock:
+                if self.status.get("busy") or getattr(self, "live_reqs", None):
+                    return
+            eng = getattr(self, "engine", None)
+            if eng is not None and hasattr(eng, "trim_working_set"):
+                eng.trim_working_set(thresh)
+        with self._trim_lock:
+            old = self._trim_timer
+            if old is not None:
+                old.cancel()
+            t = threading.Timer(delay_s, _fire)
+            t.daemon = True
+            self._trim_timer = t
+            t.start()
 
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
@@ -6586,8 +6685,44 @@ class Service:
         anneal_cfg = (raw_anneal if (thinking and isinstance(raw_anneal, dict)
                       and not req_explicit_temp and not self.inkling) else None)
         anneal_stage = 0
+        anneal_answered = False
+        anneal_next_at = 0
+        anneal_in_explore = False
+        anneal_next_explore = 0
         if anneal_cfg and float((sampling or {}).get("temperature") or 0) > 0:
-            sampling = {**(sampling or {}), "temperature": float(anneal_cfg["start"])}
+            stage_ranges = anneal_cfg.get("random_stage_ranges")
+            rand_t = anneal_cfg.get("random_temp_range")
+            rand_s = anneal_cfg.get("random_step_range")
+            exp_every = anneal_cfg.get("explore_every_tokens", 0)
+            if exp_every > 0:
+                anneal_next_explore = exp_every
+            if stage_ranges and rand_s:
+                lo, hi = stage_ranges[0]
+                t0 = round(random.uniform(lo, hi), 2)
+                first_s = anneal_cfg.get("first_step_range") or rand_s
+                anneal_next_at = random.randint(first_s[0], first_s[1])
+                sampling = {**(sampling or {}), "temperature": t0}
+                print(f"[strata] reasoning temperature random[block 1]: {t0:g} (from [{lo:g}, {hi:g}], next at {anneal_next_at} tok)", flush=True)
+            elif rand_t and rand_s:
+                t0 = round(random.uniform(rand_t[0], rand_t[1]), 2)
+                anneal_next_at = random.randint(rand_s[0], rand_s[1])
+                sampling = {**(sampling or {}), "temperature": t0}
+                print(f"[strata] reasoning temperature random start: {t0:g} (next switch at {anneal_next_at} tok)", flush=True)
+            else:
+                sampling = {**(sampling or {}), "temperature": float(anneal_cfg["start"])}
+        elif (not thinking and isinstance(raw_anneal, dict)
+              and not req_explicit_temp and not self.inkling
+              and float((sampling or {}).get("temperature") or 0) > 0):
+            ans_range = raw_anneal.get("answer_temp_range")
+            if ans_range and len(ans_range) == 2:
+                lo, hi = float(ans_range[0]), float(ans_range[1])
+                t_ans = round(random.uniform(lo, hi), 2)
+                sampling = {**(sampling or {}), "temperature": t_ans}
+                print(f"[strata] non-thinking answer temperature: {t_ans:g} (from [{lo:g}, {hi:g}])", flush=True)
+            elif raw_anneal.get("answer_temp") is not None:
+                t_ans = float(raw_anneal["answer_temp"])
+                sampling = {**(sampling or {}), "temperature": t_ans}
+                print(f"[strata] non-thinking answer temperature: {t_ans:g}", flush=True)
         soft_budget = min(budget, adaptive_cfg["initial"]) if adaptive_cfg else budget
         soft_step = adaptive_cfg["step"] if adaptive_cfg else 0
         adaptive_extensions, adaptive_reason = 0, None
@@ -6761,6 +6896,7 @@ class Service:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
                         self.last_request_at = time.time()
+                        self._cancel_ws_trim()
                         rate.clear()                    # the previous request's samples must not leak into this one
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
@@ -6918,21 +7054,84 @@ class Service:
                                 if (anneal_cfg and not emb and parser.clean and not detok.pending()
                                         and n < max_new - 8 and float((sampling or {}).get("temperature") or 0) > 0):
                                     in_reason = (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
-                                    if in_reason:
+                                    stage_ranges = anneal_cfg.get("random_stage_ranges")
+                                    rand_t = anneal_cfg.get("random_temp_range")
+                                    rand_s = anneal_cfg.get("random_step_range")
+                                    ans_range = anneal_cfg.get("answer_temp_range")
+                                    cycle_tok = anneal_cfg.get("cycle_tokens", 0)
+                                    if (stage_ranges or rand_t) and rand_s:
+                                        exp_every = anneal_cfg.get("explore_every_tokens", 0)
+                                        exp_range = anneal_cfg.get("explore_temp_range")
+                                        if in_reason:
+                                            if stage_ranges and anneal_stage >= len(stage_ranges) - 1 and exp_every > 0 and exp_range:
+                                                if not anneal_in_explore and thinking_n >= anneal_next_explore:
+                                                    anneal_in_explore = True
+                                                    anneal_next_at = thinking_n + random.randint(rand_s[0], rand_s[1])
+                                                    anneal_next_explore = ((thinking_n // exp_every) + 1) * exp_every
+                                                    new_t = round(random.uniform(exp_range[0], exp_range[1]), 2)
+                                                    cur_t = float((sampling or {}).get("temperature") or 0)
+                                                    if abs(new_t - cur_t) > 1e-6:
+                                                        anneal_next = new_t
+                                                elif anneal_in_explore and thinking_n >= anneal_next_at:
+                                                    anneal_in_explore = False
+                                                    lo, hi = stage_ranges[-1]
+                                                    new_t = round(random.uniform(lo, hi), 2)
+                                                    cur_t = float((sampling or {}).get("temperature") or 0)
+                                                    if abs(new_t - cur_t) > 1e-6:
+                                                        anneal_next = new_t
+                                            elif thinking_n >= anneal_next_at:
+                                                anneal_stage += 1
+                                                lo, hi = (stage_ranges[min(anneal_stage, len(stage_ranges) - 1)]
+                                                          if stage_ranges else rand_t)
+                                                new_t = round(random.uniform(lo, hi), 2)
+                                                if stage_ranges and anneal_stage >= len(stage_ranges) - 1 and exp_every > 0 and exp_range:
+                                                    anneal_next_at = anneal_next_explore
+                                                else:
+                                                    anneal_next_at = thinking_n + random.randint(rand_s[0], rand_s[1])
+                                                cur_t = float((sampling or {}).get("temperature") or 0)
+                                                if abs(new_t - cur_t) > 1e-6:
+                                                    anneal_next = new_t
+                                        elif not anneal_answered and thinking_n > 0:
+                                            anneal_answered = True
+                                            cur_t = float((sampling or {}).get("temperature") or 0)
+                                            if ans_range:
+                                                if not (ans_range[0] - 1e-6 <= cur_t <= ans_range[1] + 1e-6):
+                                                    anneal_next = round(random.uniform(ans_range[0], ans_range[1]), 2)
+                                            elif abs(cur_t - anneal_cfg["answer_temp"]) > 1e-6:
+                                                anneal_next = anneal_cfg["answer_temp"]
+                                    elif cycle_tok > 0:
+                                        if in_reason:
+                                            step = thinking_n // cycle_tok
+                                            if step > anneal_stage:
+                                                anneal_stage = step
+                                                anneal_next = anneal_cfg["mid"] if (step % 2 == 1) else anneal_cfg["start"]
+                                        elif not anneal_answered and thinking_n > 0:
+                                            anneal_answered = True
+                                            cur_t = float((sampling or {}).get("temperature") or 0)
+                                            if abs(cur_t - anneal_cfg["answer_temp"]) > 1e-6:
+                                                anneal_next = anneal_cfg["answer_temp"]
+                                    elif in_reason:
                                         if anneal_stage == 0 and thinking_n >= anneal_cfg["mid_tokens"]:
                                             anneal_stage = 1
                                             anneal_next = anneal_cfg["mid"]
-                                            break
                                         elif anneal_stage < 2 and thinking_n >= anneal_cfg["end_tokens"]:
                                             anneal_stage = 2
                                             anneal_next = anneal_cfg["end"]
-                                            break
                                     elif anneal_stage < 3 and thinking_n > 0:
                                         if float((sampling or {}).get("temperature") or 0) > anneal_cfg["answer_temp"] + 1e-6:
                                             anneal_stage = 3
                                             anneal_next = anneal_cfg["answer_temp"]
+                                        else:
+                                            anneal_stage = 3
+                                    if anneal_next is not None:
+                                        old_t = float((sampling or {}).get("temperature") or 0)
+                                        if getattr(self.engine, "can_temp", False) and self.engine.set_temperature(float(anneal_next)):
+                                            sampling = {**(sampling or {}), "temperature": float(anneal_next)}
+                                            print(f"[strata] reasoning temperature anneal (live): {old_t:g} -> {anneal_next:g} "
+                                                  f"at {thinking_n} thinking tokens (total {n})", flush=True)
+                                            anneal_next = None
+                                        else:
                                             break
-                                        anneal_stage = 3
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
@@ -7147,10 +7346,20 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = soft_budget = st["thinking_budget"] = None
-                            if anneal_cfg and anneal_stage < 3:
-                                anneal_stage = 3
+                            if anneal_cfg and not anneal_answered and (
+                                    anneal_cfg.get("random_stage_ranges") or anneal_cfg.get("random_temp_range")
+                                    or anneal_cfg.get("cycle_tokens", 0) > 0 or anneal_stage < 3):
+                                anneal_answered = True
+                                anneal_stage = max(anneal_stage, 3)
                                 old_t = float((sampling or {}).get("temperature") or 0)
-                                if old_t > anneal_cfg["answer_temp"] + 1e-6:
+                                ans_range = anneal_cfg.get("answer_temp_range")
+                                if ans_range:
+                                    if not (ans_range[0] - 1e-6 <= old_t <= ans_range[1] + 1e-6):
+                                        target_t = round(random.uniform(ans_range[0], ans_range[1]), 2)
+                                        sampling = {**(sampling or {}), "temperature": target_t}
+                                        print(f"[strata] reasoning temperature anneal (wrap): {old_t:g} -> "
+                                              f"{target_t:g} at {thinking_n} thinking tokens", flush=True)
+                                elif abs(old_t - anneal_cfg["answer_temp"]) > 1e-6:
                                     sampling = {**(sampling or {}), "temperature": float(anneal_cfg["answer_temp"])}
                                     print(f"[strata] reasoning temperature anneal (wrap): {old_t:g} -> "
                                           f"{anneal_cfg['answer_temp']:g} at {thinking_n} thinking tokens", flush=True)
@@ -7296,6 +7505,9 @@ class Service:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
+                                self._schedule_ws_trim()
+                        elif not self.status.get("busy"):
+                            self._schedule_ws_trim()
         except QueueCancelled:
             finish = "cancel"
             yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
@@ -10682,7 +10894,68 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         t_ans = float(raw_anneal.get("answer_temp", t_end))
         mid_tok = int(raw_anneal.get("mid_tokens", 768))
         end_tok = int(raw_anneal.get("end_tokens", 1536))
-        if mid_tok < 1 or end_tok <= mid_tok:
+        cycle_tok = int(raw_anneal.get("cycle_tokens", 0))
+        raw_sr = raw_anneal.get("random_stage_ranges")
+        raw_rt = raw_anneal.get("random_temp_range")
+        raw_rs = raw_anneal.get("random_step_range")
+        raw_fs = raw_anneal.get("first_step_range")
+        raw_ar = raw_anneal.get("answer_temp_range")
+        exp_every = int(raw_anneal.get("explore_every_tokens", 0))
+        raw_er = raw_anneal.get("explore_temp_range")
+        stage_ranges = None
+        rand_t_range = None
+        rand_s_range = None
+        first_s_range = None
+        ans_t_range = None
+        exp_t_range = None
+        if raw_sr is not None:
+            if not (isinstance(raw_sr, list) and len(raw_sr) >= 1 and isinstance(raw_rs, list) and len(raw_rs) == 2):
+                raise SystemExit("[strata] config reasoning_temp_anneal: random_stage_ranges needs a non-empty list and random_step_range [lo, hi]")
+            stage_ranges = []
+            for item in raw_sr:
+                if not (isinstance(item, list) and len(item) == 2):
+                    raise SystemExit("[strata] config reasoning_temp_anneal: each entry in random_stage_ranges must be [lo, hi]")
+                lo, hi = sorted((float(item[0]), float(item[1])))
+                if lo <= 0:
+                    raise SystemExit("[strata] config reasoning_temp_anneal: invalid stage temp range")
+                stage_ranges.append((lo, hi))
+            s_lo, s_hi = sorted((int(raw_rs[0]), int(raw_rs[1])))
+            if s_lo < 1:
+                raise SystemExit("[strata] config reasoning_temp_anneal: invalid random_step_range")
+            rand_s_range = (s_lo, s_hi)
+        elif raw_rt is not None or raw_rs is not None:
+            if not (isinstance(raw_rt, list) and len(raw_rt) == 2 and isinstance(raw_rs, list) and len(raw_rs) == 2):
+                raise SystemExit("[strata] config reasoning_temp_anneal: random_temp_range and random_step_range must both be 2-element lists")
+            t_lo, t_hi = sorted((float(raw_rt[0]), float(raw_rt[1])))
+            s_lo, s_hi = sorted((int(raw_rs[0]), int(raw_rs[1])))
+            if t_lo <= 0 or s_lo < 1:
+                raise SystemExit("[strata] config reasoning_temp_anneal: invalid random range")
+            rand_t_range = (t_lo, t_hi)
+            rand_s_range = (s_lo, s_hi)
+        if raw_fs is not None:
+            if not (isinstance(raw_fs, list) and len(raw_fs) == 2):
+                raise SystemExit("[strata] config reasoning_temp_anneal: first_step_range must be [lo, hi]")
+            fs_lo, fs_hi = sorted((int(raw_fs[0]), int(raw_fs[1])))
+            if fs_lo < 1:
+                raise SystemExit("[strata] config reasoning_temp_anneal: invalid first_step_range")
+            first_s_range = (fs_lo, fs_hi)
+        if raw_ar is not None:
+            if not (isinstance(raw_ar, list) and len(raw_ar) == 2):
+                raise SystemExit("[strata] config reasoning_temp_anneal: answer_temp_range must be [lo, hi]")
+            a_lo, a_hi = sorted((float(raw_ar[0]), float(raw_ar[1])))
+            if a_lo <= 0:
+                raise SystemExit("[strata] config reasoning_temp_anneal: invalid answer_temp_range")
+            ans_t_range = (a_lo, a_hi)
+        if exp_every > 0:
+            if not (isinstance(raw_er, list) and len(raw_er) == 2):
+                raise SystemExit("[strata] config reasoning_temp_anneal: explore_temp_range must be [lo, hi] when explore_every_tokens > 0")
+            e_lo, e_hi = sorted((float(raw_er[0]), float(raw_er[1])))
+            if e_lo <= 0:
+                raise SystemExit("[strata] config reasoning_temp_anneal: invalid explore_temp_range")
+            exp_t_range = (e_lo, e_hi)
+        if cycle_tok < 0:
+            raise SystemExit(f"[strata] config reasoning_temp_anneal: cycle_tokens ({cycle_tok}) must be >= 0")
+        if not stage_ranges and not rand_t_range and cycle_tok == 0 and (mid_tok < 1 or end_tok <= mid_tok):
             raise SystemExit(f"[strata] config reasoning_temp_anneal: expected 1 <= mid_tokens ({mid_tok}) < end_tokens ({end_tok})")
         svc.reasoning_temp_anneal = {
             "start": t_start,
@@ -10690,10 +10963,32 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             "end": t_end,
             "mid_tokens": mid_tok,
             "end_tokens": end_tok,
+            "cycle_tokens": cycle_tok,
+            "random_stage_ranges": stage_ranges,
+            "random_temp_range": rand_t_range,
+            "random_step_range": rand_s_range,
+            "first_step_range": first_s_range,
+            "answer_temp_range": ans_t_range,
+            "explore_every_tokens": exp_every,
+            "explore_temp_range": exp_t_range,
             "answer_temp": t_ans,
         }
-        print(f"[strata] reasoning temperature anneal: {t_start:g} -> {t_mid:g} (@{mid_tok} tok) -> "
-              f"{t_end:g} (@{end_tok} tok), answer={t_ans:g}", flush=True)
+        if stage_ranges and rand_s_range:
+            s_desc = " -> ".join(f"[{a:g},{b:g}]" for a, b in stage_ranges)
+            a_desc = f"[{ans_t_range[0]:g},{ans_t_range[1]:g}]" if ans_t_range else f"{t_ans:g}"
+            f_desc = f"first_step [{first_s_range[0]}, {first_s_range[1]}] tok, " if first_s_range else ""
+            e_desc = f", explore [{exp_t_range[0]:g},{exp_t_range[1]:g}] every {exp_every} tok" if (exp_every > 0 and exp_t_range) else ""
+            print(f"[strata] reasoning temperature staged-random: {s_desc} (tail cruise), "
+                  f"{f_desc}step [{rand_s_range[0]}, {rand_s_range[1]}] tok{e_desc}, answer={a_desc}", flush=True)
+        elif rand_t_range and rand_s_range:
+            print(f"[strata] reasoning temperature random: [{rand_t_range[0]:g}, {rand_t_range[1]:g}] "
+                  f"every [{rand_s_range[0]}, {rand_s_range[1]}] tok, answer={t_ans:g}", flush=True)
+        elif cycle_tok > 0:
+            print(f"[strata] reasoning temperature cycle: {t_start:g} <-> {t_mid:g} (every {cycle_tok} tok), "
+                  f"answer={t_ans:g}", flush=True)
+        else:
+            print(f"[strata] reasoning temperature anneal: {t_start:g} -> {t_mid:g} (@{mid_tok} tok) -> "
+                  f"{t_end:g} (@{end_tok} tok), answer={t_ans:g}", flush=True)
     recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
     if recovery is True:
         recovery = "recover"
@@ -10701,6 +10996,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
+    trim_ws = float(cfg.get("trim_ws_threshold_gib") or 0)
+    if trim_ws > 0:
+        svc.trim_ws_threshold_gib = trim_ws
+        print(f"[strata] idle working-set trim: threshold {trim_ws:g} GiB (after 5 s idle)", flush=True)
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group
