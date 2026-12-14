@@ -1,6 +1,8 @@
 ﻿param(
     [string]$Endpoint = "",
-    [string]$RepoId = "unsloth/Qwen4-35B-A3B-GGUF"
+    [string]$RepoId = "unsloth/Qwen4-35B-A3B-GGUF",
+    [ValidateSet("", "full", "all", "12", "10", "8", "6", "4")]
+    [string]$MemoryMode = ""
 )
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -102,34 +104,85 @@ if ($mtpFile -and -not (Test-Path $MtpDir)) {
 $badVocab = Join-Path $MtpDir "draft_vocab.bin"
 if (Test-Path $badVocab) { Remove-Item -Force $badVocab }
 
-# 6. Write runtime config JSON
+# 6. Choose memory mode & write runtime config JSON
+$totalRam = 0
+try {
+    $osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+    $totalRam = [math]::Round($osInfo.TotalVisibleMemorySize / 1MB, 1)
+} catch {
+    $totalRam = 0
+}
+if (-not $MemoryMode) {
+    $recNum = if ($totalRam -ge 60) { "1" } elseif ($totalRam -ge 44) { "3" } else { "4" }
+    Write-Host ""
+    Write-Host "请选择默认内存模式（检测到本机物理内存: $totalRam GB，后续启动时可随时按 c 修改）：" -ForegroundColor Yellow
+    Write-Host "  [1] 关闭省内存 · 全量 Arena 满血模式   (最快 100%，物理内存 ~22-32 GB，推荐 64 GB+)"
+    Write-Host "  [2] 省内存 · 全补集无上限 (~11.7 GiB)  (约 -7.8% 速度，零 NVMe 冷读)"
+    Write-Host "  [3] 省内存 · 10 GiB 高配档             (约 -7% 速度，物理内存 ~15-26 GB，48 GB 推荐)"
+    Write-Host "  [4] 省内存 ·  8 GiB 甜点档             (约 -8% 速度，物理内存 ~9-15 GB，32/48 GB 最稳)"
+    Write-Host "  [5] 省内存 ·  6 GiB 压缩档             (约 -11% 速度，虚拟提交直降 ~11 GiB，32 GB 多开)"
+    Write-Host "  [6] 省内存 ·  4 GiB 极限档             (约 -10% 速度，虚拟提交直降 ~13 GiB，24-32 GB)"
+    $mPick = Read-Host "输入 1-6（默认 $recNum）"
+    if (-not $mPick -or -not $mPick.Trim()) { $mPick = $recNum }
+    switch ($mPick.Trim()) {
+        "1" { $MemoryMode = "full" }
+        "2" { $MemoryMode = "all" }
+        "3" { $MemoryMode = "10" }
+        "4" { $MemoryMode = "8" }
+        "5" { $MemoryMode = "6" }
+        "6" { $MemoryMode = "4" }
+        default { $MemoryMode = if ($totalRam -ge 60) { "full" } elseif ($totalRam -ge 44) { "10" } else { "8" } }
+    }
+}
+
 $exePath = Join-Path $Root "bin\strata.exe"
 $tokDir = Join-Path $PackDir "tokenizer"
+$defaultCtx = if ($totalRam -ge 44) { "262152" } else { "131072" }
 $argsList = @(
     "--native-dense-gguf", $trunk,
     "--ple-gguf", $pleFile.FullName,
     "--expert-cache", "auto",
-    "--prefill", "2048",
+    "--prefill", "auto",
     "--kv", "int8",
-    "--kv-grow",
-    "--max-context", "131072",
+    "--kv-resident", "32768",
+    "--max-context", $defaultCtx,
     "--prompt-cache", "3",
     "--prompt-cache-tail",
+    "--short-read", "256",
     "--pcie-frac", "0",
     "--pack", $PackDir,
     "--native", $trunk,
-    "--vram-reserve-mib", "1152"
+    "--vram-reserve-mib", "640"
 )
 if (Test-Path $MtpDir) {
     $argsList += @("--mtp", $MtpDir, "--spec", "3", "--suffix-draft", "3")
+}
+if ($MemoryMode -ne "full") {
+    $argsList += @("--resident-experts")
+    if ($MemoryMode -ne "all") {
+        $argsList += @("--resident-budget-gib", $MemoryMode)
+    }
+    $argsList += @("--adapt-async", "1")
 }
 
 $cfgObj = [ordered]@{
     exe = $exePath
     cwd = $ModelsDir
+    user_args = @(
+        "--vram-reserve-mib", "640",
+        "--kv-resident", "32768",
+        "--prefill", "auto"
+    )
     args = $argsList
     env = [ordered]@{
         ONEAPI_DEVICE_SELECTOR = "level_zero:gpu"
+        STRATA_SYCL_VMM = "0"
+        STRATA_HOST_UNCACHED = "0"
+        STRATA_MMVQ_KREG = "1"
+        STRATA_GR_FUSED = "1"
+        STRATA_IQ_DECODE_FAST = "1"
+        STRATA_QSA_SCORES_TRANSPOSED = "1"
+        STRATA_QSA_TOPK_SCAN = "1"
         STRATA_VERIFY_STEPPED = "0"
         STRATA_SH_STREAM = "0"
         STRATA_VERIFY_PIPE = "0"
@@ -137,8 +190,9 @@ $cfgObj = [ordered]@{
         STRATA_RING_TIMEOUT_S = "10"
         STRATA_SYCL_EXPERT_USM = "1"
         STRATA_SYCL_EXPERT_REFILL_ASYNC = "1"
-        STRATA_CACHE_BIAS = "0.45"
-        STRATA_CACHE_BIAS_MIN_RANK = "5"
+        STRATA_CACHE_BIAS = "0.55"
+        STRATA_CACHE_BIAS_MIN_RANK = "4"
+        STRATA_NO_LARGEPAGES = $(if ($totalRam -ge 60) { "0" } else { "1" })
     }
     tokenizer = $tokDir
     model_name = "Qwen4-35B-A3B-Strata-B580"
@@ -148,9 +202,21 @@ $cfgObj = [ordered]@{
     parallel = 1
     reasoning_effort = "high"
     fit_max_tokens = $true
+    host = "127.0.0.1"
+    port = 8095
+    sampling = [ordered]@{
+        temperature = 0.45
+        top_p = 0.95
+        top_k = 20
+        presence_penalty = 0.0
+        penalty_last_n = 16
+    }
+    lazy_load = $false
+    idle_unload_s = 0
 }
 $cfgOut = Join-Path $CfgDir "strata-b580-q4km.json"
-[IO.File]::WriteAllText($cfgOut, ($cfgObj | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText($cfgOut, ($cfgObj | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
 
 Write-Host ""
-Write-Host "[完成] 所有模型与配置已就绪！请双击 2-一键启动服务.cmd 启动本地 API。" -ForegroundColor Green
+Write-Host "[完成] 所有模型与配置已就绪（内存模式: $MemoryMode，上下文: $defaultCtx）！" -ForegroundColor Green
+Write-Host "       请双击 2-一键启动服务.cmd 启动；启动前输入 c 可随时修改省内存档位及其他自定义设置。" -ForegroundColor Green

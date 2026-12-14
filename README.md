@@ -72,8 +72,13 @@
 
 ### 开箱使用（面向群友）
 1. 前往 **[Releases](../../releases)** 下载整合包并解压至纯英文路径（如 `D:\Qwen4-B580`）。
-2. 运行 **`1-一键下载并打包模型.cmd`**（支持 HuggingFace 官方源与国内 `hf-mirror.com`）。
-3. 运行 **`2-一键启动服务.cmd`**，暴露标准 OpenAI / Anthropic 接口 `http://127.0.0.1:8095/v1`（可直接接入 Cherry Studio / Open WebUI / Pi / Claude Code / Cursor）。
+2. 运行 **`1-一键下载并打包模型.cmd`**（支持 HuggingFace 官方源与国内 `hf-mirror.com`，打包完成后会根据本机内存推荐并引导选择默认省内存档位）。
+3. 运行 **`2-一键启动服务.cmd`**，启动前会显示当前配置摘要：
+   - **直接按回车**：沿用已保存配置秒启，暴露标准 OpenAI / Anthropic 接口 `http://127.0.0.1:8095/v1`（可直接接入 Cherry Studio / Open WebUI / Pi / Claude Code / Cursor）。
+   - **输入 `c` 进入自定义设置菜单**（修改后自动写回 `config\strata-b580-q4km.json` 持久生效，同时锁定 `--kv int8` 与模型常驻显存不卸载）：
+     - **内存模式 / 省内存档位**：关闭省内存（全量 Arena 满血）、全补集无盘读（`~11.7 GiB`）、省内存 `10 / 8 / 6 / 4 GiB` 档位
+     - **其他自定义项**：上下文窗口（`64K / 128K / 256K`）、前缀缓存槽位（`--prompt-cache 3 / 1`）、显存预留（`--vram-reserve-mib 640 / 1152` 或自定义）、Prefill 策略（`auto / 2048`）、思考力度（`low / high / xhigh`）、采样温度预设（`0.45 / 0.75 / 0.0` 或自定义）、监听地址与端口（`127.0.0.1` 或局域网 `0.0.0.0`）、Windows 2MB 大页开关（`STRATA_NO_LARGEPAGES`），以及按本机内存**一键恢复推荐配置 (`r`)**。
+   - **命令行直达示例**（免交互）：`2-一键启动服务.cmd -MemoryMode 8 -MaxContext 131072 -PromptCache 1 -NoPrompt`（`MemoryMode` 支持 `full / all / 10 / 8 / 6 / 4`）。
 
 ### 与上游 `Niko1221/Strata` 差异及升级同步
 本仓库将全部本地修改收敛在 3 个独立补丁中（暂缓向上游提 PR，待本地长期稳定后再评估）：
