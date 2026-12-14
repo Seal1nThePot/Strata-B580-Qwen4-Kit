@@ -59,8 +59,9 @@
 
 - **显卡**：**Intel Arc B580 / B570（Battlemage `bmg-g21` 12 GB）**，更新至最新 Intel Arc 驱动（多显平台建议显示器插核显，将完整 12 GB 独显留给模型）。
 - **内存与虚拟内存（重要）**：
-  - `Q4_K_M` + 256K `kv int8` 实际物理内存占 **`~21–22 GB`**（其中 `18.6 GB` 为全量专家总仓库，`2.58 GB` 为 256K 锁页 KV），系统虚拟提交（Commit）约 `33 GB`。
-  - 48 GB 桌面机建议在配置 `env` 中加 **`STRATA_NO_LARGEPAGES=1`**（实测零掉速，避免 2 MB 大页将 18.6 GB 物理锁死导致 96% 卡顿），并将 Windows 页面文件设为 **自动管理** 或 **16–32 GB**（防止 48 GB 机器撞 Commit 天花板）。
+  - 默认全量 Arena 模式下，`Q4_K_M` + 256K `kv int8` 实际物理内存占 `~21–32 GB`，虚拟提交（Commit）约 `33 GB`。
+  - **强烈推荐低内存补集模式（`--resident-experts --resident-budget-gib 8`）**：显存装最热的 3,880 个专家，内存仅保留 8 GiB 热补集（极少数冷专家按需直读 NVMe），实测仅付出 **-8.4%** Decode 速度（`101.3 → 92.7 tok/s`），即可将 `strata.exe` 物理内存压至 **`8.7–15.3 GiB`**、虚拟提交直砍 **`-9.3 GiB`**（48 GB 机器整机内存从 **97% 降至 53%–65%**，32 GB 机器也能轻松流畅运行）。
+  - 48 GB 桌面机同时建议在配置 `env` 中加 **`STRATA_NO_LARGEPAGES=1`**（零掉速，避免 2 MB 大页物理锁死），并将 Windows 页面文件设为 **自动管理** 或 **16–32 GB**。
   - 生产服务建议 **常驻 GPU**（`"lazy_load": false`, `"idle_unload_s": 0`, 关闭 `vram_elastic`），不卸载到内存；需要释放时直接完整卸载清空显存与内存。
 - **硬盘**：NVMe SSD，剩余空间 ≥ 80 GB（存放 `Q4_K_M` + `PLE-BF16` + `Q8_0 DFlash2`）。
 - **系统**：Windows 10/11 x64 + Python 3.10–3.12。

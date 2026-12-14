@@ -157,4 +157,17 @@
 - **虚拟内存提交（Commit Limit）红线问题**：满血 `strata.exe` 单进程虚拟提交约 `32.9 GB`，若 Windows 手动固定了较小的 `pagefile.sys`（如 9.5 GB，导致总 Commit Limit 仅 `54.9 GB`），即使物理内存还剩 8 GB，总 Commit 也会顶到 `98.7%` 引发浏览器/IDE 闪退。
   - **解法**：将 Windows 分页文件设为 **自动管理** 或手动扩充至 **初始 `16384 MB` / 最大 `32768 MB`**（仅作虚拟提交记账空间，实测硬盘仅写入 ~1 GB，不会狂写 SSD），重启后 Commit Limit 升至 `62–78 GB` 彻底消除红线。
 
+### 4. 补集低内存模式实测（`--resident-experts --resident-budget-gib <N>`）
+默认 `ArenaExpertSource` 会在内存保留全量 10,240 专家（`18.6 GiB`）并与显存 3,880 热专家（`6.88 GiB`）重复。启用 `--resident-experts`（`FileExpertSource` 补集模式）仅在内存保存显存未命中的补集专家，配合 `--resident-budget-gib` 可进一步将冷尾专家留在 NVMe SSD 按需读取（8K 代码实测，`--kv int8`，Q8_0 DFlash2，`STRATA_NO_LARGEPAGES=1`）：
+
+| 档位 | `strata` 物理内存 (`WS`) | 虚拟提交 (`Priv`) | 整机内存占比 | Prefill | Decode | 速度变化 |
+|---|---:|---:|---:|---:|---:|---:|
+| 默认全量 Arena | 21.68 – 32.04 GiB | 32.72 GiB | 74% – 97% | 1,633.2 | 101.25 tok/s | 基准 |
+| `--resident-experts`（全补集） | **14.91 GiB** | 29.30 GiB | 64.1% | **1,681.1** | 93.30 tok/s | -7.8% |
+| **`--resident-experts --resident-budget-gib 8`（推荐）** | **8.68 – 15.33 GiB** | **23.46 GiB (-9.3G)** | **52.8% – 65.4%** | 1,406.9 | **92.72 tok/s** | **-8.4%** |
+| `--resident-experts --resident-budget-gib 6` | 15.38 GiB | 21.78 GiB (-10.9G) | 65.7% | 1,422.1 | 89.15 tok/s | -11.9% |
+| `--resident-experts --resident-budget-gib 4` | 15.52 GiB | 19.77 GiB (-13.0G) | 66.3% | 1,354.2 | 91.20 tok/s | -9.9% |
+
+> **生产选型**：`--resident-experts --resident-budget-gib 8` 以 **-8.4%** 速度换回 **-6.4 GiB 物理内存与 -9.3 GiB 虚拟提交**，整机常驻 GPU 启动后内存仅 **52.8%**（24.1 / 45.7 GB），同时彻底消除 48 GB 桌面机 Commit 红线。
+
 
