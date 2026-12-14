@@ -1,4 +1,4 @@
-﻿diff --git a/engine/sycl/src/kernels/cuda/dflash2.dp.cpp b/engine/sycl/src/kernels/cuda/dflash2.dp.cpp
+diff --git a/engine/sycl/src/kernels/cuda/dflash2.dp.cpp b/engine/sycl/src/kernels/cuda/dflash2.dp.cpp
 index 7fe550e..e39458b 100644
 --- a/engine/sycl/src/kernels/cuda/dflash2.dp.cpp
 +++ b/engine/sycl/src/kernels/cuda/dflash2.dp.cpp

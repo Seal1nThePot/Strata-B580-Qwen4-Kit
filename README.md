@@ -4,13 +4,18 @@
 
 ---
 
+**[2026-12-14 更新：xhigh 退火与有效输出检查](docs/b580-xhigh-20261214.md)**
+
+旧四题表保留作历史记录。旧版原生脚本传入 `temp=0.45`，v0.2.30 SYCL 的 `GEN` 解析器读取 `temperature=` 并忽略未知键，默认温度为 0。历史运行缺少有效温度证据，不能将下表当作已验证的 0.45 采样成绩。
+
+
 ## 核心亮点
 
 - **手写 SYCL `Q8_0` DFlash2 内核**：补齐上游 SYCL 后端缺失的 `df2_q8_tile` 与 SIMD16 pair `gemm8p_launch`（`STRATA_DP4A`），**同一个 `strata.exe` 同时兼容 `Q4_0` 与 `Q8_0` DFlash2 pack**；在 B580 上仅多占 153 MiB 显存，综合 Decode 稳涨 **`+5.13 tok/s`**、接受率 **`+3.1%`**（英文推理 `+5.9%`）。
-- **256K 真实工况全档高速**：在 4 轮连续真实工程任务（英文架构文档 + 中文别墅外墙 3D 建模方案 + Three.js 网页前端 + 微信小程序，随机采样 `temp=0.45`）下：
+- **256K 真实工况全档高速**：在 4 轮连续真实工程任务（英文架构文档 + 中文别墅外墙 3D 建模方案 + Three.js 网页前端 + 微信小程序，脚本标称 `temp=0.45`，实际未核实）下：
   - **`Q4_K_M`**：Prefill 峰值 **`1,782 tok/s`**，64K 综合 Decode **`108.98 tok/s`**，256K 满上下文仍稳 **`90.01 tok/s`**（HTTP 代码重构实战峰值 **`142.9 tok/s`**）。
   - **纯 `Q8_0`**：Prefill 峰值 **`1,513 tok/s`**，32K 综合 Decode **`91.62 tok/s`**，128K 仍稳 **`85.46 tok/s`**，256K **`69.37 tok/s`**。
-- **清晰可维护的上游补丁体系**：与上游 `Niko1221/Strata v0.2.30` 仅差 **7 个文件（+259 / -13 行）**，拆分为 3 个独立 `.patch` 文件，详见 [`docs/UPSTREAM_DIFF.md`](docs/UPSTREAM_DIFF.md)，上游更新后可无痛 `git apply` 保留全部本地优化。
+- **清晰可维护的上游补丁体系**：与上游 `Niko1221/Strata v0.2.30` 仅差 **8 个补丁目标文件（+276 / -14 行）**，拆分为 4 个独立 `.patch` 文件，详见 [`docs/UPSTREAM_DIFF.md`](docs/UPSTREAM_DIFF.md)，上游更新后可无痛 `git apply` 保留全部本地优化。
 
 ---
 
@@ -18,7 +23,7 @@
 
 > **测试平台**：Intel Arc B580 (12 GB) + AMD Ryzen 9 9900X + 48 GB DDR5（Windows 11）  
 > **统一配置**：`Strata 0.1.79` Patched+Lean（`bmg-g21` AOT）+ **SYCL `Q8_0` DFlash2** (`--spec 7 --suffix-draft 8 --draft-conf 0.40`) + `--max-context 262152 --kv-resident 32768 --kv int8 --prefill auto --short-read 256 --vram-reserve-mib 640` + `STRATA_NO_LARGEPAGES=1`  
-> **测试任务**：不做合成针海，每档连续跑 4 轮真实工程任务（R1 英文架构文档 / R2 中文别墅 3D 建模方案 / R3 Three.js 3D 选砖网页前端 / R4 微信小程序选砖报价模块，每档输出 `2,200 tokens`，`temp=0.45, top_p=0.95`）
+> **测试任务**：不做合成针海，每档连续跑 4 轮真实工程任务（R1 英文架构文档 / R2 中文别墅 3D 建模方案 / R3 Three.js 3D 选砖网页前端 / R4 微信小程序选砖报价模块，每档输出 `2,200 tokens`，脚本标称 `temp=0.45, top_p=0.95`）
 
 ![Intel Arc B580 Q4_K_M vs Q8_0 4K-256K Real Workload](docs/b580-q4-vs-q8-256k-real-workload.svg)
 
@@ -81,12 +86,12 @@
    - **命令行直达示例**（免交互）：`2-一键启动服务.cmd -MemoryMode 8 -MaxContext 131072 -PromptCache 1 -NoPrompt`（`MemoryMode` 支持 `full / all / 10 / 8 / 6 / 4`）。
 
 ### 与上游 `Niko1221/Strata` 差异及升级同步
-本仓库将全部本地修改收敛在 3 个独立补丁中（暂缓向上游提 PR，待本地长期稳定后再评估）：
+本仓库将全部本地修改收敛在 4 个独立补丁中（暂缓向上游提 PR，待本地长期稳定后再评估）：
 - [`patches/0.1.79-bmg-g21-lean.patch`](patches/0.1.79-bmg-g21-lean.patch) — `bmg-g21` AOT 精简与 `native_router` cache-bias 优化
 - [`patches/0.2.30-sycl-dflash2-q8_0.patch`](patches/0.2.30-sycl-dflash2-q8_0.patch) — SYCL `Q8_0` DFlash2 内核（单 exe 双兼容 `Q4_0 / Q8_0`）
 - [`patches/0.2.30-vram-fit-user-prefill.patch`](patches/0.2.30-vram-fit-user-prefill.patch) — 修复 `vram_fit.py` 误将 `--prefill auto` 降级为 256 的问题
 
-完整 7 个文件差异说明与上游版本升级重放步骤见 **[`docs/UPSTREAM_DIFF.md`](docs/UPSTREAM_DIFF.md)**，深度调优方法论与负优化避坑记录见 **[`agent.md`](agent.md)**。
+完整 8 个文件差异说明与上游版本升级重放步骤见 **[`docs/UPSTREAM_DIFF.md`](docs/UPSTREAM_DIFF.md)**，深度调优方法论与负优化避坑记录见 **[`agent.md`](agent.md)**。
 
 ---
 

@@ -29,16 +29,18 @@
 
 当 `Niko1221/Strata` 发布新版本（例如 `v0.2.31` 或 `v0.3.0`）时，按以下 4 步即可在几分钟内完成同步并保留全部本地优化：
 
+2026-12-14 已将补丁统一为 UTF-8、LF，四份补丁依次应用到 v0.2.30 的独立 Git 索引后，与本地八份修改文件一致。v0.2.31 与 v0.2.30 的 `engine/sycl` 子树相同，`terminal/serve/server.py` 有变化。切换前请单独检查本地服务端增强。以下示例中 `$upstreamDir` 和 `$kitDir` 分别指向上游与本套件的本地仓库根目录。
+
 ### 第 1 步：拉取上游最新源码到干净分支
 ```powershell
-cd H:\Qwen4-35B-A3B\.runtime\strata-0.2.30-bmg-g21\source
+Set-Location $upstreamDir
 git fetch origin --tags
 git checkout -b local-bmg-g21-v0.2.31 v0.2.31
 ```
 
 ### 第 2 步：逐个预检并应用本地补丁
 ```powershell
-$patchDir = "C:\Users\26641\.gemini\antigravity\scratch\strata-b580-qwen4-kit\patches"
+$patchDir = Join-Path $kitDir "patches"
 
 # 1. bmg-g21 精简与路由加速补丁
 git apply --check "$patchDir\0.1.79-bmg-g21-lean.patch"

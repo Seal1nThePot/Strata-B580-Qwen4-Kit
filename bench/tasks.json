@@ -1,0 +1,18 @@
+{
+  "system": "You are a principal full-stack architect, 3D graphics engineer, and WeChat Mini Program specialist. Deliver concrete, production-ready technical documents, 3D modeling specs, and runnable code.",
+  "series": [
+    "[Task 1 - English Technical Spec Document]\nWrite a structured English technical architecture document for a browser-based 3D villa exterior ceramic-tile visualizer (covering geometry LOD, PBR material pipeline, WebGL memory budget, and mobile performance targets).",
+    "[任务2 - 中文建筑外墙3D建模与施工交付文档]\n基于上述架构，用中文撰写一份面向别墅外墙陶瓷砖企业的《3D建筑建模与材质贴图交付方案》，包括别墅立面分区建模规范、不同规格瓷砖（600x1200 / 300x600）UV无缝拼接、法线/粗糙度PBR贴图标准、以及客户实拍照片叠加对比的落地流程。",
+    "[任务3 - 网页前端设计（Three.js 3D别墅外墙选砖预览页）]\n编写一个完整、可直接运行的单页前端核心代码（HTML + CSS + Three.js ES Module），实现：1) 简化的双层别墅外墙3D建筑模型（含屋顶、墙面、窗洞与底座）；2) 右侧选砖面板支持切换3种陶瓷砖材质与砖缝颜色并实时更新UV平铺；3) OrbitControls 360度旋转缩放与昼夜光照切换。",
+    "[任务4 - 微信小程序设计（选砖配置与外墙面积报价模块）]\n编写微信小程序页面代码（包含 page.wxml、page.wxss 核心样式与 page.js 完整逻辑），实现：选砖规格/色号切换、输入别墅长宽高与门窗扣除面积自动计算瓷砖片数与损耗率（8%）、生成报价清单并支持一键分享给客户经理。"
+  ],
+  "calibration": [
+    "一件商品先涨价20%，再降价20%，现价为240元。原价是多少？说明计算依据。",
+    "一个矩形房间长5.4米、宽3.6米，铺600毫米正方形砖。按面积加8%损耗后，整箱购买，每箱4片，每箱168元。给出最少箱数与总价，并列出推算过程。",
+    "一批砖共480片，A仓发出自己库存的1/4，B仓发出自己库存的1/3，合计发出140片。算出两仓原库存各多少，列方程验算。",
+    "别墅长12米宽8米，外墙高6米，门窗共扣24平方米，瓷砖600×1200毫米，损耗8%，每片36元。按总面积估算并向上取整，给出采购片数、材料报价和公式。",
+    "给工厂核算一笔含税报价。含税单价113元、税率13%，订120片，整单含税金额打九折，再加不参与折扣的免税运费300元。列出折后不含税货款、税额与最终付款金额，展示计算过程。",
+    "两个施工班组合作，甲单独做12天，乙单独做18天。甲先单独干2天，随后双方一起干到完工。总工期是多少天？列式验证。"
+  ],
+  "code": "Write a complete Python module implementing an LRU cache class with get, put, delete, resize and a __repr__, using collections.OrderedDict, with type hints and docstrings, followed by a pytest test file covering every method. Output only code."
+}

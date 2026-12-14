@@ -1,0 +1,46 @@
+{
+  "reasoning_temp_anneal": {
+    "start": 0.75,
+    "mid": 0.65,
+    "end": 0.6,
+    "mid_tokens": 512,
+    "end_tokens": 1024,
+    "cycle_tokens": 0,
+    "random_stage_ranges": [
+      [
+        0.55,
+        0.55
+      ],
+      [
+        0.7,
+        0.8
+      ],
+      [
+        0.6,
+        0.7
+      ],
+      [
+        0.55,
+        0.65
+      ]
+    ],
+    "first_step_range": [
+      256,
+      384
+    ],
+    "random_step_range": [
+      512,
+      1024
+    ],
+    "explore_every_tokens": 8000,
+    "explore_temp_range": [
+      0.7,
+      0.8
+    ],
+    "answer_temp_range": [
+      0.55,
+      0.55
+    ],
+    "answer_temp": 0.55
+  }
+}
