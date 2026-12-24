@@ -33,7 +33,7 @@
 - 构建脚本 `build-v0.2.41-bmg-g21.cmd`（VS 2026 Community x64 + Windows SDK 10.0.26100.0 + oneAPI 2026.2.0 icx + Ninja）在现有构建目录上做增量验证：重配置成功、ninja no work to do、退出码 0。
 - 完整构建产出 `strata.exe` 后，在 B580 上通过 v0.2.41 控制端 `server.py` 启动，`/v1/status` 为 loaded、context 262152；短 `reasoning_effort=low` 请求正常返回。
 - 基准脚本：`starta-New/bench-ab-off.py`，单轮 `reasoning_effort=off`、`temperature=0`。主表为 MTP 配置（`--mtp ... --spec 3`，DF2 未启用）：LoRA 与无 LoRA 的 decode 为中文 74.1 vs 74.1、Python 106.9 vs 106.7、文档 67.7 vs 68.0 tok/s；不同停止点输出长度不同（中文 964 vs 850、文档 478 vs 459），单轮数据不足以声称 LoRA 或 cache-bias 修复带来提速。
-- DFlash2 Q4_0 补充测速（LoRA 开启，单轮，2026-12-23）：中文 71.7（859 tok）、Python 114.8（1400）、文档 93.4（526）tok/s；与 MTP 主表同时存在 suffix-draft / VERIFY_PIPE / DF2 环境开关差异，非严格单变量；Q8_0 DFlash2 pack 未测。原始 JSON：`docs/bench-v0.2.41-lora-df2-q4-0-20261223.json`。
+- DFlash2 补充测速（LoRA 开启，单轮，2026-12-23）：Q4_0 pack 中文 71.7（859 tok）、Python 114.8（1400）、文档 93.4（526）tok/s（原始 JSON：`docs/bench-v0.2.41-lora-df2-q4-0-20261223.json`）；Q8_0 pack 中文 73.1（979）、Python 111.3（1400）、文档 98.0（505）tok/s（原始 JSON：`docs/bench-v0.2.41-lora-df2-q8-0-20261223.json`）。与 MTP 主表同时存在 suffix-draft / VERIFY_PIPE / DF2 环境开关差异，非严格单变量；均为单轮，不能断言 Q8_0 稳定更快。
 - 完整测试环境、配置与原始 JSON 见 [`docs/v0.2.41-lora-port-20261223.md`](v0.2.41-lora-port-20261223.md)、[`docs/bench-v0.2.41-lora-bias-20261223.json`](bench-v0.2.41-lora-bias-20261223.json)、[`docs/bench-v0.2.41-nolora-bias-20261223.json`](bench-v0.2.41-nolora-bias-20261223.json)。
 - 本次未覆盖：128K/256K 长上下文、工具调用/多轮、视觉、其它 LoRA 形状/量化类型、CUDA/HIP/Metal 后端。
 
