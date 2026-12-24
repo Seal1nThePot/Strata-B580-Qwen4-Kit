@@ -4,6 +4,10 @@
 
 ---
 
+**[2026-12-23 更新：v0.2.41 合并补丁与 GGUF LoRA 移植](docs/v0.2.41-lora-port-20261223.md)**
+
+上游基准已升级到 `Niko1221/Strata v0.2.41`（Engine `0.1.93`）。新增统一补丁 [`patches/0.2.41-b580-qwen4-kit.patch`](patches/0.2.41-b580-qwen4-kit.patch)（13 个文件，+567 / -24 行），合并 `bmg-g21` AOT 精简与 `native_router` cache-bias、SYCL `Q8_0` DFlash2、`vram_fit --prefill auto`、Live TEMP，以及旧生产栈的 **GGUF LoRA 私有内存注入**。构建使用 [`build-v0.2.41-bmg-g21.cmd`](build-v0.2.41-bmg-g21.cmd)。实测 LoRA 122/122 目标全部生效、decode 与无 LoRA 对照同档（单轮结果与限制见报告）。旧 v0.2.30 的 4 个拆分补丁保留作历史参考。
+
 **[2026-12-14 更新：xhigh 退火与有效输出检查](docs/b580-xhigh-20261214.md)**
 
 旧四题表保留作历史记录。旧版原生脚本传入 `temp=0.45`，v0.2.30 SYCL 的 `GEN` 解析器读取 `temperature=` 并忽略未知键，默认温度为 0。历史运行缺少有效温度证据，不能将下表当作已验证的 0.45 采样成绩。
@@ -15,7 +19,7 @@
 - **256K 真实工况全档高速**：在 4 轮连续真实工程任务（英文架构文档 + 中文别墅外墙 3D 建模方案 + Three.js 网页前端 + 微信小程序，脚本标称 `temp=0.45`，实际未核实）下：
   - **`Q4_K_M`**：Prefill 峰值 **`1,782 tok/s`**，64K 综合 Decode **`108.98 tok/s`**，256K 满上下文仍稳 **`90.01 tok/s`**（HTTP 代码重构实战峰值 **`142.9 tok/s`**）。
   - **纯 `Q8_0`**：Prefill 峰值 **`1,513 tok/s`**，32K 综合 Decode **`91.62 tok/s`**，128K 仍稳 **`85.46 tok/s`**，256K **`69.37 tok/s`**。
-- **清晰可维护的上游补丁体系**：与上游 `Niko1221/Strata v0.2.30` 仅差 **8 个补丁目标文件（+276 / -14 行）**，拆分为 4 个独立 `.patch` 文件，详见 [`docs/UPSTREAM_DIFF.md`](docs/UPSTREAM_DIFF.md)，上游更新后可无痛 `git apply` 保留全部本地优化。
+- **清晰可维护的上游补丁体系**：当前基准为上游 `Niko1221/Strata v0.2.41`，全部本地修改收敛在单个 [`patches/0.2.41-b580-qwen4-kit.patch`](patches/0.2.41-b580-qwen4-kit.patch)（**13 个文件，+567 / -24 行**），覆盖 bmg-g21 AOT 精简、native_router cache-bias、SYCL Q8_0 DFlash2、vram_fit、Live TEMP 与 GGUF LoRA 移植；详见 [`docs/UPSTREAM_DIFF.md`](docs/UPSTREAM_DIFF.md) 与 [`docs/v0.2.41-lora-port-20261223.md`](docs/v0.2.41-lora-port-20261223.md)。旧 v0.2.30 的 4 个补丁仍保留在 `patches/` 作历史参考。
 
 ---
 
@@ -86,12 +90,12 @@
    - **命令行直达示例**（免交互）：`2-一键启动服务.cmd -MemoryMode 8 -MaxContext 131072 -PromptCache 1 -NoPrompt`（`MemoryMode` 支持 `full / all / 10 / 8 / 6 / 4`）。
 
 ### 与上游 `Niko1221/Strata` 差异及升级同步
-本仓库将全部本地修改收敛在 4 个独立补丁中（暂缓向上游提 PR，待本地长期稳定后再评估）：
-- [`patches/0.1.79-bmg-g21-lean.patch`](patches/0.1.79-bmg-g21-lean.patch) — `bmg-g21` AOT 精简与 `native_router` cache-bias 优化
-- [`patches/0.2.30-sycl-dflash2-q8_0.patch`](patches/0.2.30-sycl-dflash2-q8_0.patch) — SYCL `Q8_0` DFlash2 内核（单 exe 双兼容 `Q4_0 / Q8_0`）
-- [`patches/0.2.30-vram-fit-user-prefill.patch`](patches/0.2.30-vram-fit-user-prefill.patch) — 修复 `vram_fit.py` 误将 `--prefill auto` 降级为 256 的问题
+当前基准为上游 `v0.2.41`（Engine `0.1.93`），全部本地修改收敛在单个统一补丁中（暂缓向上游提 PR，待本地长期稳定后再评估）：
+- [`patches/0.2.41-b580-qwen4-kit.patch`](patches/0.2.41-b580-qwen4-kit.patch) — bmg-g21 AOT 精简与 `native_router` cache-bias、SYCL Q8_0 DFlash2、vram_fit `--prefill auto`、Live TEMP、GGUF LoRA 私有内存注入
+- [`build-v0.2.41-bmg-g21.cmd`](build-v0.2.41-bmg-g21.cmd) — VS 2026 + oneAPI icx + Ninja 的 bmg-g21 AOT 构建脚本
+- [`docs/v0.2.41-lora-port-20261223.md`](docs/v0.2.41-lora-port-20261223.md) — 移植记录、LoRA 限制、构建/测试结果与基准 JSON 说明
 
-完整 8 个文件差异说明与上游版本升级重放步骤见 **[`docs/UPSTREAM_DIFF.md`](docs/UPSTREAM_DIFF.md)**，深度调优方法论与负优化避坑记录见 **[`agent.md`](agent.md)**。
+旧的 `v0.2.30` 四个拆分补丁（`0.1.79-bmg-g21-lean.patch`、`0.2.30-sycl-dflash2-q8_0.patch`、`0.2.30-vram-fit-user-prefill.patch`、`0.1.79-live-temp-switch.patch`）保留在 `patches/` 目录作历史参考，应用到 `v0.2.41` 时只使用统一补丁。完整文件差异说明与上游升级重放步骤见 **[`docs/UPSTREAM_DIFF.md`](docs/UPSTREAM_DIFF.md)**，深度调优方法论与负优化避坑记录见 **[`agent.md`](agent.md)**。
 
 ---
 

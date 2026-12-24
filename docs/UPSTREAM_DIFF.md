@@ -1,83 +1,108 @@
 # 本地补丁与上游 `Niko1221/Strata` 差异清单及同步指南
 
-> **基准上游版本**：`Niko1221/Strata v0.2.30`（Engine `0.1.79`）  
-> **本地专版目标**：Intel Arc B580 / B570（Battlemage `bmg-g21` 12 GB）AOT  
-> **上游 PR 策略**：当前暂缓向上游提 PR，先通过独立 `.patch` 文件在本地长期验证稳定；待上游发布新版本时按本文流程无痛重放（Rebase / Apply）。
+> **当前基准上游版本**：`Niko1221/Strata v0.2.41`（Engine `0.1.93`）
+> **本地专版目标**：Intel Arc B580 / B570（Battlemage `bmg-g21` 12 GB）AOT
+> **当前统一补丁**：`patches/0.2.41-b580-qwen4-kit.patch`（13 个文件，+567 / -24 行）
+> **上游 PR 策略**：当前暂缓向上游提 PR，先在本地长期验证稳定。
 
 ---
 
-## 一、与上游的差异文件总览
+## 一、v0.2.41 合并内容
 
-全部引擎/控制层改动被拆分为 **4 个相互独立、互不冲突的补丁文件**，均保存在仓库 `patches/` 目录（另附 `terminal/serve/server.py` 服务端增强）：
+统一补丁覆盖以下五组改动，全部针对 `v0.2.41` 生成：
 
-| 补丁文件 | 改动文件 | 改动目的与核心收益 |
+| 改动组 | 涉及文件 | 说明 |
 |---|---|---|
-| [`patches/0.1.79-bmg-g21-lean.patch`](../patches/0.1.79-bmg-g21-lean.patch) | `engine/sycl/CMakeLists.txt`<br>`engine/sycl/include/strata/core/verify.hpp`<br>`engine/sycl/src/core/verify.cpp`<br>`engine/sycl/include/strata/kernels/native_router.hpp`<br>`engine/sycl/src/kernels/cuda/native_router.dp.cpp` | 1. 精简 `bmg-g21` AOT 编译目标。<br>2. 优化 B580 `native_router` 的 `cache_bias` 路由内核（配合 `STRATA_CACHE_BIAS=0.55`、`STRATA_CACHE_BIAS_MIN_RANK=4`），降低 CPU 回退专家比例与 verify 窗口延迟。 |
-| [`patches/0.2.30-sycl-dflash2-q8_0.patch`](../patches/0.2.30-sycl-dflash2-q8_0.patch) | `engine/sycl/src/kernels/cuda/dflash2.dp.cpp` | 为 Intel SYCL 后端补齐 **`df2_q8_tile`** 与 SIMD16 pair **`gemm8p_launch` / `gemm8p_nc`**（`sycl::int4` + `STRATA_DP4A`），消除上游 `the SYCL drafter runs the Q4_0 pack only` 限制，使**同一个 `strata.exe` 自动兼容 `Q4_0` 和 `Q8_0` 两种 DFlash2 pack**（+5.13 tok/s、接受率 +3.1%）。 |
-| [`patches/0.2.30-vram-fit-user-prefill.patch`](../patches/0.2.30-vram-fit-user-prefill.patch) | `terminal/strata_control/vram_fit.py` | 修复 `server.py` 经由 `vram_fit` 在 12 GB B580 跑 256K/512K 时误将 `--prefill auto` 降级为 `chunks of 256`（导致 Prefill 暴跌 7 倍）的问题，允许 `user_args` 显式锁定 `--prefill auto`。 |
-| [`patches/0.1.79-live-temp-switch.patch`](../patches/0.1.79-live-temp-switch.patch) | `engine/sycl/src/program/generate.cpp` | 新增后台 stdin 指令 **`TEMP <float>`** 与 `READY <ctx> stop temp` 能力声明，在每轮 decode 顶部零开销热更新采样温度（无需 stop+resume 停顿 `~1.5 s`），长思考端到端提速 `+11%`。 |
+| bmg-g21 AOT 精简与 native_router cache-bias | `engine/sycl/CMakeLists.txt`、`engine/sycl/include/strata/core/verify.hpp`、`engine/sycl/include/strata/kernels/native_router.hpp`、`engine/sycl/src/core/verify.cpp`、`engine/sycl/src/kernels/cuda/native_router.dp.cpp` | 保留上游新版 Qwen4RoutePlan / resident_plan_has_aux / native_router_plan_one / plan_many；`native_router_topk` 增加可选 `d_res` 参数。上游 `route_planned` 路径不读取 `d_res`，因此当 `STRATA_CACHE_BIAS > 0` 且有 `hits_.d_res` 时绕过 `route_planned`，改走带 `d_res` 的 `native_router_topk`。配合 `STRATA_CACHE_BIAS=0.35`、`STRATA_CACHE_BIAS_MIN_RANK=5`。 |
+| SYCL `Q8_0` DFlash2 内核 | `engine/sycl/src/kernels/cuda/dflash2.dp.cpp` | 补齐 `df2_q8_tile` 与 SIMD16 pair `gemm8p_launch` / `gemm8p_nc`（`sycl::int4` + `STRATA_DP4A`），消除 `the SYCL drafter runs the Q4_0 pack only` 限制，单 exe 兼容 `Q4_0` / `Q8_0` DFlash2 pack。 |
+| vram_fit `--prefill auto` 锁定 | `terminal/strata_control/vram_fit.py` | 允许 `user_args` 显式指定 `--prefill auto`，避免 12 GB 卡上被误降级为 256。 |
+| Live TEMP 温度热切换 | `engine/sycl/src/program/generate.cpp` | 后台 stdin 支持 `TEMP <float>` 与 `READY <ctx> stop temp`；decode 每轮顶部热更新采样温度，配合增强 server 自动识别，旧 server 可回退 stop+resume。 |
+| GGUF LoRA 私有内存注入（旧生产栈移植） | `engine/sycl/include/strata/core/gguf_lora.hpp`、`engine/sycl/src/core/gguf_lora.cpp`（新增）、`engine/sycl/src/core/native_head.cpp`、`engine/sycl/src/core/native_dense.cpp`、`engine/sycl/src/core/expert_source.cpp`、`engine/sycl/src/program/generate.cpp`、`engine/sycl/CMakeLists.txt` | 新增 `--lora-scaled FILE:SCALE`，在私有内存 / 私有专家 arena 中把 LoRA 合并进 embedding、dense 权重、各层 `ffn_down_exps` 专家权重与 `blk.1.ple_value.weight`；adapter 进入 session config fingerprint。 |
 
-> **服务端增强（`terminal/serve/server.py` + `terminal/serve/qwen4_session.py`）**：
-> - 自动识别引擎 `READY ... temp` 能力并启用 **Live `TEMP` 零停顿热切换**（旧版引擎自动回退到 stop+resume）。
-> - 支持思考温度分段随机退火（默认 `[[0.7, 0.8], [0.6, 0.7], [0.55, 0.65]]`，每 `8000` tok 插入探索块，可选 `first_step_range` 首段低温）。
-> - 修复非思考请求（`thinking=False`）未显式传温度时跳过 `answer_temp_range` 的 bug。
-> - 新增 **多槽本地硬盘 KV 缓存（`MultiSlotCache`，`kv_disk_slots: 5`、`kv_disk_min_tokens: 8192`）**：单对话连续运行 0 写盘开销；切对话自动落盘当前长对话并按最长公共前缀 `2–4 s` 恢复目标对话，消灭多长对话切换的 `20–90 s` 冷 Prefill，且 0 额外内存占用。
-> - 新增 Windows 空闲工作集修剪（`trim_ws_threshold_gib: 22`、`trim_ws_idle_s: 60`），连续工作全程热态，空闲 60 秒且 `WS` 超阈值时自动调用 `SetProcessWorkingSetSize(-1, -1)` 释放冷页。
+### LoRA 使用约束
+
+- adapter GGUF 需满足：`general.type=adapter`、`general.architecture=qwen4exp`、`adapter.type=lora`、`adapter.lora_alpha` 为数值；张量为 F32、成对 `*.lora_a` / `*.lora_b` 且 rank-1；支持 BF16（type 30）与 Q4_K/Q5_K/Q6_K（type 12/13/14）。
+- 需要 native 权重、PLE 与单卡私有专家 arena；与 `--mmap-experts`、`--stream-experts`、`--shared-expert-arena`、`--layer-split`、`--no-ple` 或 `STRATA_ARENA_MMAP` 不兼容，启动时会报错。
+- 使用 `--lora-scaled` 时需把 `ggml-base.dll`、`libomp.dll` 复制到 `strata.exe` 同目录（Q4_K/Q5_K/Q6_K 权重的反量化/再量化通过它们完成）。
+- LoRA 仅在 `engine/sycl` 路径移植，未接入 CUDA/HIP/Metal；未验证非 rank-1 或其它量化类型。
+- 启动成功日志：`strata: LoRA 122/122 native targets applied in private memory (effective scale 1.8)`。如果 adapter 中某个目标没有被当前模型加载路径使用，`check_complete()` 会报 `LoRA: target not loaded`。
+
+### v0.2.41 验证记录
+
+- `git apply --check` 与 `git apply` 在干净的 `v0.2.41` 工作树上均通过；应用后为 13 个文件、+567 / -24 行。
+- 构建脚本 `build-v0.2.41-bmg-g21.cmd`（VS 2026 Community x64 + Windows SDK 10.0.26100.0 + oneAPI 2026.2.0 icx + Ninja）在现有构建目录上做增量验证：重配置成功、ninja no work to do、退出码 0。
+- 完整构建产出 `strata.exe` 后，在 B580 上通过 v0.2.41 控制端 `server.py` 启动，`/v1/status` 为 loaded、context 262152；短 `reasoning_effort=low` 请求正常返回。
+- 基准脚本：`starta-New/bench-ab-off.py`，单轮 `reasoning_effort=off`、`temperature=0`；LoRA 与无 LoRA 对照的 decode：中文 74.1 vs 74.1、Python 106.9 vs 106.7、文档 67.7 vs 68.0 tok/s。不同停止点的输出长度不同（中文 964 vs 850、文档 478 vs 459），单轮数据不足以声称 LoRA 或 cache-bias 修复带来提速。
+- 完整测试环境、配置与原始 JSON 见 [`docs/v0.2.41-lora-port-20261223.md`](v0.2.41-lora-port-20261223.md)、[`docs/bench-v0.2.41-lora-bias-20261223.json`](bench-v0.2.41-lora-bias-20261223.json)、[`docs/bench-v0.2.41-nolora-bias-20261223.json`](bench-v0.2.41-nolora-bias-20261223.json)。
+- 本次未覆盖：128K/256K 长上下文、工具调用/多轮、视觉、其它 LoRA 形状/量化类型、CUDA/HIP/Metal 后端。
 
 ---
 
-## 二、上游更新后如何保留本地改动（标准同步流程）
+## 二、v0.2.41 同步与重建步骤
 
-当 `Niko1221/Strata` 发布新版本（例如 `v0.2.31` 或 `v0.3.0`）时，按以下 4 步即可在几分钟内完成同步并保留全部本地优化：
-
-2026-12-14 已将补丁统一为 UTF-8、LF，四份补丁依次应用到 v0.2.30 的独立 Git 索引后，与本地八份修改文件一致。v0.2.31 与 v0.2.30 的 `engine/sycl` 子树相同，`terminal/serve/server.py` 有变化。切换前请单独检查本地服务端增强。以下示例中 `$upstreamDir` 和 `$kitDir` 分别指向上游与本套件的本地仓库根目录。
-
-### 第 1 步：拉取上游最新源码到干净分支
+### 第 1 步：拉取上游 `v0.2.41` 到干净工作树
 ```powershell
 Set-Location $upstreamDir
 git fetch origin --tags
-git checkout -b local-bmg-g21-v0.2.31 v0.2.31
+git checkout --detach v0.2.41
 ```
 
-### 第 2 步：逐个预检并应用本地补丁
+### 第 2 步：预检并应用统一补丁
 ```powershell
 $patchDir = Join-Path $kitDir "patches"
-
-# 1. bmg-g21 精简与路由加速补丁
-git apply --check "$patchDir\0.1.79-bmg-g21-lean.patch"
-git apply "$patchDir\0.1.79-bmg-g21-lean.patch"
-
-# 2. SYCL Q8_0 DFlash2 内核补丁（若上游已原生支持 df2_q8_tile 则可跳过此补丁）
-git apply --check "$patchDir\0.2.30-sycl-dflash2-q8_0.patch"
-git apply "$patchDir\0.2.30-sycl-dflash2-q8_0.patch"
-
-# 3. vram_fit --prefill auto 锁定补丁（若上游已修复则可跳过此补丁）
-git apply --check "$patchDir\0.2.30-vram-fit-user-prefill.patch"
-git apply "$patchDir\0.2.30-vram-fit-user-prefill.patch"
-
-# 4. 引擎运行期 Live TEMP 零停顿温度热切换补丁
-git apply --check "$patchDir\0.1.79-live-temp-switch.patch"
-git apply "$patchDir\0.1.79-live-temp-switch.patch"
+git apply --check "$patchDir\0.2.41-b580-qwen4-kit.patch"
+git apply "$patchDir\0.2.41-b580-qwen4-kit.patch"
 ```
-> 若某补丁因上游代码行号变化出现 `--check` 冲突，可使用 `git apply --3way <patch>` 自动三方合并，或按上表对应文件手动合入并重新导出补丁覆盖 `patches/`。
+若上游后续版本行号变化导致冲突，可先 `git apply --3way <patch>` 或按上表手动合入，再重新导出统一补丁。
 
-### 第 3 步：重新编译 `bmg-g21` AOT 专版 `strata.exe`
+### 第 3 步：编译 `bmg-g21` AOT 专版
 ```powershell
-cmd /c "H:\Qwen4-35B-A3B\.runtime\strata-0.2.30-bmg-g21\build-bmg-g21-patched.cmd"
+$env:STRATA_SRC = $upstreamDir
+$env:BUILD_DIR = Join-Path $upstreamDir "build-v0.2.41-bmg-g21"
+$env:VS_DEV_CMD = "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\Tools\VsDevCmd.bat"
+$env:ONESDK = "C:\Program Files (x86)\Intel\oneAPI"
+cmd /c "$kitDir\build-v0.2.41-bmg-g21.cmd"
 ```
+脚本可覆盖 `STRATA_SRC`（默认当前目录）、`BUILD_DIR`（默认 `%STRATA_SRC%\build-v0.2.41-bmg-g21`）、`VS_DEV_CMD`、`ONESDK`、`WDK_ROOT`、`WDK_VER`；CMake 参数为 `-DSTRATA_SYCL_AOT=bmg-g21 -DSTRATA_SYCL_PARITY=OFF -DSTRATA_SYCL_NO_ONEMKL=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_Q4S=OFF`。
 
 ### 第 4 步：回归验证与导出新补丁
-1. 跑 `bench-q4-vs-q8-256k.py` 或至少 1 轮 8K/32K 真实工况确认 `expert_slots`、`Prefill`、`Decode` 和 `DFlash2` 接受率无回退。
-2. 若调整了补丁，重新 `git diff` 覆盖 `patches/*.patch` 并提交到本仓库。
+1. 用目标配置启动服务，确认 `/v1/status` 为 loaded；若启用 LoRA，确认日志出现 `LoRA N/N native targets`。
+2. 至少跑 1 轮短 prefill/decode 基准与 1 轮固定长度生成（如本报告 Python 1400），并核对输出与原配置是否合理。
+3. 若调整了补丁，从干净的 `v0.2.41` 基线重新 `git diff` 导出统一补丁并提交。
 
 ---
 
-## 三、本地运行时配置差异（非源码改动）
+## 三、服务端增强（本地 `terminal/serve`，非统一引擎补丁）
 
-除上述 C++/Python 补丁外，本地生产配置（`strata-mtp-pi-256k.json`）相对上游默认值的关键定制：
-- **常驻 GPU 策略**：`"lazy_load": false`、`"idle_unload_s": 0`、`vram_elastic` 关闭（不自动卸到内存；手动卸载时连同进程一并彻底释放显存与内存）。
-- **48 GB 桌面机内存防锁死**：`"STRATA_NO_LARGEPAGES": "1"` + `"STRATA_RESIDENT_PIN": "0"`（实测零掉速，避免专家池锁死不可分页 WDDM 共享内存，搭配 `"trim_ws_threshold_gib": 22` + `"trim_ws_idle_s": 60` 空闲自动修剪冷页）。
-- **强制 `--kv int8` + `--kv-resident 32768` + `--prompt-cache 1` + `--vram-reserve-mib 512`**：256K 完整 INT8 KV，显存锁死 32K 窗口，把 12 GB 显存最大限度留给专家缓存，并配合多槽硬盘 KV 缓存（`kv_disk_slots: 5`）实现多长对话秒切。
-- **BIOS 开启 AVX-512（Ryzen 9000 等平台）**：实测 CPU 回退专家提速约 `+38%`（86.9 → 119.9 tok/s）。
-- **纯 DFlash2 `Q4_0-causal` 甜点（推荐 `nxtlvltech/DBlaze-FT-Qwen4-35B-A3B` 重训版打包为 `--q4_0`）**：`--draft dflash2 --draft-tap block-input --draft-conf 0.40 --spec 7 --suffix-draft 8` + `STRATA_VERIFY_PIPE=1` + `STRATA_DF2_LOOKUP_SKIP=4`（比 `Q8_0` 省 `128 MiB` VRAM 多塞 ~70 个热专家槽、Prefill `+8.4%`、Decode 实测提升 `+3.6% ~ +19.6%`；不叠加 `--mtp`）。
-- **收紧自适应思考预算**：`reasoning_adaptive_budget` 设为 `initial: 1536`、`tool_success_max: 1280`（`max: 262152` 保留），减少简单工具返回时的冗余思考，显著缩短端到端 Agent 任务总耗时。
+仓库中的 `terminal/serve/server.py` 与 `terminal/serve/qwen4_session.py` 保留了本地增强（注意本次 v0.2.41 基准测试使用的是 starta-New 里的原版 v0.2.41 server，未启用这些增强）：
+
+- 自动识别引擎 `READY ... temp` 能力并启用 **Live `TEMP` 零停顿热切换**（旧版引擎回退 stop+resume）。
+- 思考温度分段随机退火（默认 `[[0.7, 0.8], [0.6, 0.7], [0.55, 0.65]]`，每 8000 tok 插入探索块，可选 `first_step_range`）。
+- 修复非思考请求（`thinking=False`）未显式传温度时跳过 `answer_temp_range` 的 bug。
+- 多槽本地硬盘 KV 缓存（`MultiSlotCache`，`kv_disk_slots: 5`、`kv_disk_min_tokens: 8192`）。
+- Windows 空闲工作集修剪（`trim_ws_threshold_gib: 22`、`trim_ws_idle_s: 60`）。
+
+---
+
+## 四、历史基准：v0.2.30（Engine 0.1.79）
+
+以下四个拆分补丁仍保留在 `patches/` 中，只适用于 `v0.2.30`，不要与 `v0.2.41` 统一补丁重复应用：
+
+| 补丁文件 | 改动文件 | 改动目的 |
+|---|---|---|
+| `patches/0.1.79-bmg-g21-lean.patch` | `CMakeLists.txt`、`verify.hpp`、`verify.cpp`、`native_router.hpp`、`native_router.dp.cpp` | bmg-g21 AOT 精简与 `native_router` cache-bias（配合 `STRATA_CACHE_BIAS=0.55`、`STRATA_CACHE_BIAS_MIN_RANK=4`）。 |
+| `patches/0.2.30-sycl-dflash2-q8_0.patch` | `engine/sycl/src/kernels/cuda/dflash2.dp.cpp` | SYCL `Q8_0` DFlash2 内核。 |
+| `patches/0.2.30-vram-fit-user-prefill.patch` | `terminal/strata_control/vram_fit.py` | 允许 `--prefill auto`。 |
+| `patches/0.1.79-live-temp-switch.patch` | `engine/sycl/src/program/generate.cpp` | Live `TEMP` 温度热切换。 |
+
+旧版本服务端增强与调优记录保留在仓库历史及 `agent.md` 中。
+
+---
+
+## 五、本地运行时配置差异（非源码改动，历史记录）
+
+- 常驻 GPU 策略：`lazy_load=false`、`idle_unload_s=0`、`vram_elastic` 关闭。
+- 48 GB 桌面机防锁死：`STRATA_NO_LARGEPAGES=1` + `STRATA_RESIDENT_PIN=0`，配合 `trim_ws_threshold_gib=22` + `trim_ws_idle_s=60`。
+- `--kv int8` + `--kv-resident 32768` + `--prompt-cache 1` + `--vram-reserve-mib 512`，配合多槽硬盘 KV 缓存。
+- BIOS 开启 AVX-512（Ryzen 9000 等平台）可提升 CPU 回退专家速度。
+- DFlash2 `Q4_0-causal` 甜点与思考预算收紧等参数属于旧版调优结论，需在新版上重新测量后再采用。

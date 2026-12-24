@@ -1,0 +1,928 @@
+diff --git a/engine/sycl/CMakeLists.txt b/engine/sycl/CMakeLists.txt
+index 67786cd..ca780b3 100644
+--- a/engine/sycl/CMakeLists.txt
++++ b/engine/sycl/CMakeLists.txt
+@@ -192,10 +192,6 @@ endif()
+ 
+ add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:${_sycl_flags}>" ${_sycl_fp_precise} -Wno-unused-parameter
+                     -Wno-unused-variable -Wno-deprecated-declarations)
+-if(WIN32)
+-  set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/iq_kernels.dp.cpp
+-               APPEND PROPERTY COMPILE_OPTIONS /fp:precise /clang:-ffp-contract=off)
+-endif()
+ add_link_options(${_sycl_link})
+ 
+ # --- source resolution: the migrated copy when there is one, the original otherwise -------------------------------
+@@ -390,7 +386,7 @@ add_library(strata_kernels STATIC ${_kernels})
+ target_include_directories(strata_kernels PRIVATE ${STRATA_ROOT}/third_party/ggml)
+ target_link_libraries(strata_kernels PUBLIC strata_core)
+ 
+-strata_resolve(_engine src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
++strata_resolve(_engine src/core/gguf_lora.cpp src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+                        src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp
+                        src/core/mtp.cpp src/core/conversation_snapshot.cpp src/core/conversation_state.cpp
+                        src/core/conversation_memory.cpp   # 0.1.31: the conversation snapshots (#216)
+diff --git a/engine/sycl/include/strata/core/gguf_lora.hpp b/engine/sycl/include/strata/core/gguf_lora.hpp
+new file mode 100644
+index 0000000..07bb164
+--- /dev/null
++++ b/engine/sycl/include/strata/core/gguf_lora.hpp
+@@ -0,0 +1,19 @@
++#pragma once
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace strata::core::gguf_lora {
++// This loader folds rank-one F32 GGUF adapters into private native weights at model load.
++void open(const std::string& path, float strength);
++bool enabled();
++bool has(const std::string& name);
++void start_matrix(const std::string& name, int cols, int rows, int experts, int type);
++void merge_rows(const std::string& name, int expert, int first, int rows, int cols, int type,
++                const uint8_t* src, uint8_t* dst);
++std::vector<uint8_t> merge_matrix(const std::string& name, int cols, int rows, int type,
++                                  const uint8_t* src, size_t bytes);
++void check_complete();
++size_t count();
++uint64_t identity();
++}
+diff --git a/engine/sycl/include/strata/core/verify.hpp b/engine/sycl/include/strata/core/verify.hpp
+index f027607..540ac37 100644
+--- a/engine/sycl/include/strata/core/verify.hpp
++++ b/engine/sycl/include/strata/core/verify.hpp
+@@ -89,7 +89,7 @@ public:
+     Verifier& operator=(const Verifier&) = delete;
+     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
+     void set_ep(const VerifyEp& ep) { ep_cfg_ = ep; }                       // SYCL port: before init
+-    bool ep_on() const { return ep_cfg_.device >= 0; }
++    bool ep_on() const { return false; }
+ 
+     /// The watchdog's view of the window in flight (issue #31): the layer, the GPU's sequence, the flags.
+     void diag(std::FILE* f) const;
+diff --git a/engine/sycl/include/strata/kernels/native_router.hpp b/engine/sycl/include/strata/kernels/native_router.hpp
+index 4127d2d..081d69d 100644
+--- a/engine/sycl/include/strata/kernels/native_router.hpp
++++ b/engine/sycl/include/strata/kernels/native_router.hpp
+@@ -19,7 +19,8 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
+ /// SYCL port: the same for 256 experts (the Coder) as well as 512; logits [n, n_expert].
+ void native_router_top10_multi_ne(const float* logits, int32_t* ids, float* weights, int n_tok, int n_expert, void* stream);
+ bool native_router_topk_supported(int n_expert, int k);
+-void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream);
++void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream,
++                        const int32_t* d_res = nullptr);
+ struct Qwen4RoutePlan {
+     const int32_t* residency;
+     const uint8_t* cache_base;
+diff --git a/engine/sycl/src/core/expert_source.cpp b/engine/sycl/src/core/expert_source.cpp
+index a1040cc..8f5a78c 100644
+--- a/engine/sycl/src/core/expert_source.cpp
++++ b/engine/sycl/src/core/expert_source.cpp
+@@ -4,6 +4,7 @@
+ #include <dpct/dpct.hpp>
+ #include "strata/sycl_queue.hpp"
+ #include "strata/core/expert_source.hpp"
++#include "strata/core/gguf_lora.hpp"
+ #include "strata/core/conversation_memory.hpp"   // #5519: zfs_arc_reclaimable_bytes (the shared reader)
+ #include "strata/core/remote_experts.hpp"
+ #include "strata/core/peer_experts.hpp"
+@@ -3844,6 +3845,33 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
+         err = "ArenaExpertSource: the load read " + std::to_string(st.bytes) + " B of " + std::to_string(want);
+         return false;
+     }
++    if (gguf_lora::enabled()) {
++        // All consumers (CPU misses, GPU cache, and prompt GEMM) read this private arena.
++        // Never edit a shared arena or the mmap cache.
++        try {
++            for (int l = 0; l < n_layers; ++l) {
++                const std::string name = "blk." + std::to_string(l) + ".ffn_down_exps.weight";
++                if (!gguf_lora::has(name)) continue;
++                const auto& fm = lay.fmt.at(l);
++                const int cols = int(fm.n_ff), rows = int(fm.n_embd);
++                gguf_lora::start_matrix(name, cols, rows, int(n_expert), fm.d_type);
++                std::atomic<int> next_expert{0};
++                auto work = [&] {
++                    for (;;) {
++                        const int e = next_expert.fetch_add(1);
++                        if (e >= n_expert) break;
++                        auto* w = a->data() + lay.blob_offset(l,e) + fm.down_off;
++                        gguf_lora::merge_rows(name,e,0,rows,cols,fm.d_type,w,w);
++                    }
++                };
++                std::vector<std::jthread> pool;
++                unsigned workers = (std::min)(12u,(std::max)(1u,std::thread::hardware_concurrency()));
++                for (unsigned i=1;i<workers;++i) pool.emplace_back(work);
++                work(); pool.clear();
++                if ((l+1)%10==0) std::fprintf(stderr,"strata: LoRA expert layers %d/%lld\n",l+1,(long long)n_layers);
++            }
++        } catch (const std::exception& ex) { delete a; err=ex.what(); return false; }
++    }
+     if (std::getenv("STRATA_VERIFY_ARENA") != nullptr) {   // tests: the loaded arena's checksum, any loader
+         std::fprintf(stderr, "strata generate: expert arena checksum %016llx (%.2f GiB)\n",
+                      (unsigned long long) fnv1a64(a->data(), want), (double) want / (1ull << 30));
+diff --git a/engine/sycl/src/core/gguf_lora.cpp b/engine/sycl/src/core/gguf_lora.cpp
+new file mode 100644
+index 0000000..8bdde17
+--- /dev/null
++++ b/engine/sycl/src/core/gguf_lora.cpp
+@@ -0,0 +1,168 @@
++#include "strata/core/gguf_lora.hpp"
++#include "strata/artifact/gguf_reader.hpp"
++#include <algorithm>
++#include <atomic>
++#include <bit>
++#include <cmath>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <thread>
++#include <stdexcept>
++#include <limits>
++#ifdef _WIN32
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#endif
++
++namespace strata::core::gguf_lora {
++namespace {
++using Decode = void (*)(const void*, float*, int64_t);
++using Encode = void (*)(const float*, void*, int64_t);
++struct Codec { Decode decode; Encode encode; size_t block_bytes; };
++void* symbol(const std::string& name) {
++#ifdef _WIN32
++    // Load only the codec beside this opt-in engine executable.
++    static const auto library = [] {
++        wchar_t path[32768];
++        auto n = GetModuleFileNameW(nullptr, path, 32768);
++        if (!n || n >= 32768) return HMODULE(nullptr);
++        std::wstring full(path, n); full.resize(full.find_last_of(L"\\/") + 1);
++        return LoadLibraryExW((full + L"ggml-base.dll").c_str(), nullptr,
++                             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
++    }();
++    void* p = library ? reinterpret_cast<void*>(GetProcAddress(library, name.c_str())) : nullptr;
++#else
++    static void* library = dlopen("libggml-base.so", RTLD_NOW | RTLD_LOCAL);
++    void* p = library ? dlsym(library, name.c_str()) : nullptr;
++#endif
++    if (!p) throw std::runtime_error("LoRA: missing ggml-base codec " + name);
++    return p;
++}
++Codec codec(int type) {
++    const char* q = type == 12 ? "q4_K" : type == 13 ? "q5_K" : type == 14 ? "q6_K" : nullptr;
++    if (!q) throw std::runtime_error("LoRA: unsupported native weight type " + std::to_string(type));
++    return {reinterpret_cast<Decode>(symbol(std::string("dequantize_row_") + q)),
++            reinterpret_cast<Encode>(symbol(std::string("quantize_row_") + q + "_ref")),
++            type == 12 ? 144u : type == 13 ? 176u : 210u};
++}
++struct Pair {
++    const TensorInfo *a = nullptr, *b = nullptr;
++    const float *av = nullptr, *bv = nullptr;
++    Codec format{};
++    bool used = false;
++};
++std::unique_ptr<GgufFile> file;
++std::map<std::string, Pair> pairs;
++float scale;
++uint64_t digest;
++}
++void open(const std::string& path, float strength) {
++    if (file || !std::isfinite(strength)) throw std::runtime_error("LoRA: invalid strength or multiple adapters");
++    file = std::make_unique<GgufFile>(path);
++    auto tag = [&](const char* key, const char* value) {
++        const auto* m = file->get(key);
++        if (!m || m->s != value) throw std::runtime_error(std::string("LoRA: unexpected ") + key);
++    };
++    tag("general.type","adapter"); tag("general.architecture","qwen4exp"); tag("adapter.type","lora");
++    auto* alpha = file->get("adapter.lora_alpha");
++    if (!alpha || !alpha->is_num() || !std::isfinite(alpha->num())) throw std::runtime_error("LoRA: missing or invalid alpha");
++    scale = strength * float(alpha->num());
++    if (!std::isfinite(scale)) throw std::runtime_error("LoRA: scale overflow");
++    digest = 14695981039346656037ull;
++    auto hash = [](const void* data, size_t size) {
++        const auto* p = static_cast<const uint8_t*>(data);
++        for (size_t i=0; i<size; ++i) { digest ^= p[i]; digest *= 1099511628211ull; }
++    };
++    hash(&scale, sizeof(scale));
++    for (const auto& t : file->tensors()) {
++        bool a = t.name.ends_with(".lora_a");
++        if ((!a && !t.name.ends_with(".lora_b")) || t.type != 0 || t.shape.size()<2 || t.shape.size()>3)
++            throw std::runtime_error("LoRA: unsupported tensor " + t.name);
++        uint64_t n = 1, end = file->file_size() - file->data_start();
++        for (auto d:t.shape) {
++            if (!d || d > (end / sizeof(float)) / n) throw std::runtime_error("LoRA: invalid shape " + t.name);
++            n *= d;
++        }
++        if (t.offset > end - n*sizeof(float) || t.offset % alignof(float)) throw std::runtime_error("LoRA: invalid range " + t.name);
++        const float* v = reinterpret_cast<const float*>(file->tensor_data(t));
++        for (size_t i=0; i<n; ++i) if (!std::isfinite(v[i])) throw std::runtime_error("LoRA: nonfinite " + t.name);
++        hash(t.name.data(), t.name.size()); hash(t.shape.data(), t.shape.size()*sizeof(uint64_t)); hash(v,n*sizeof(float));
++        auto& pair = pairs[t.name.substr(0,t.name.size()-7)];
++        auto& side = a ? pair.a : pair.b;
++        if (side) throw std::runtime_error("LoRA: duplicate " + t.name);
++        side = &t; (a ? pair.av : pair.bv) = v;
++    }
++    if (pairs.empty()) throw std::runtime_error("LoRA: empty adapter");
++    for (const auto& [name, p]:pairs)
++        if (!p.a || !p.b) throw std::runtime_error("LoRA: incomplete pair " + name);
++}
++bool enabled() { return bool(file); }
++bool has(const std::string& name) { return pairs.contains(name); }
++uint64_t identity() { return digest; }
++size_t count() { return pairs.size(); }
++void start_matrix(const std::string& name, int cols, int rows, int experts, int type) {
++    auto& p = pairs.at(name);
++    bool emb = name == "token_embd.weight";
++    std::vector<uint64_t> a = {emb ? 1u : uint64_t(cols), emb ? uint64_t(rows) : 1u};
++    std::vector<uint64_t> b = {1u, emb ? uint64_t(cols) : uint64_t(rows)};
++    if (experts>1) { a.push_back(experts); b.push_back(experts); }
++    if (p.a->shape != a || p.b->shape != b) throw std::runtime_error("LoRA: incompatible rank or dimensions for " + name);
++    if (type != 30) {
++        if (cols%256) throw std::runtime_error("LoRA: incomplete quantization block " + name);
++        p.format = codec(type);
++    }
++    p.used = true;
++}
++void merge_rows(const std::string& name, int expert, int first, int rows, int cols, int type,
++                const uint8_t* src, uint8_t* dst) {
++    const Pair& p = pairs.at(name);
++    bool emb = name == "token_embd.weight";
++    const float* direction = emb ? p.bv : p.av + size_t(expert)*cols;
++    const float* factors = emb ? p.av : p.bv + size_t(expert)*p.b->shape[1];
++    thread_local std::vector<float> row;
++    row.resize(cols);
++    const size_t stride = type == 30 ? size_t(cols)*2 : size_t(cols/256)*p.format.block_bytes;
++    for (int i=0; i<rows; ++i, src+=stride, dst+=stride) {
++        float factor = scale*factors[first+i];
++        if (!factor) { if (dst!=src) std::memcpy(dst,src,stride); continue; }
++        if (type==30) {
++            auto* in = reinterpret_cast<const uint16_t*>(src);
++            auto* out = reinterpret_cast<uint16_t*>(dst);
++            for (int j=0;j<cols;++j) {
++                float v = std::bit_cast<float>(uint32_t(in[j])<<16) + factor*direction[j];
++                uint32_t u = std::bit_cast<uint32_t>(v);
++                out[j] = uint16_t((u+0x7fffu+((u>>16)&1u))>>16);
++            }
++        } else {
++            p.format.decode(src,row.data(),cols);
++            for (int j=0;j<cols;++j) row[j] += factor*direction[j];
++            p.format.encode(row.data(),dst,cols);
++        }
++    }
++}
++std::vector<uint8_t> merge_matrix(const std::string& name, int cols, int rows, int type,
++                                  const uint8_t* src, size_t bytes) {
++    if (!has(name)) return {};
++    start_matrix(name,cols,rows,1,type);
++    size_t stride = type==30 ? size_t(cols)*2 : size_t(cols/256)*pairs.at(name).format.block_bytes;
++    if (bytes != stride*rows) throw std::runtime_error("LoRA: invalid matrix byte count " + name);
++    std::vector<uint8_t> result(bytes);
++    std::atomic<int> next{0};
++    auto work = [&] { for (;;) {
++        int i = next.fetch_add(32); if (i>=rows) break;
++        merge_rows(name,0,i,std::min(32,rows-i),cols,type,src+i*stride,result.data()+i*stride);
++    }};
++    std::vector<std::jthread> pool;
++    auto workers = std::min(12u,std::max(1u,std::thread::hardware_concurrency()));
++    for (unsigned i=1;i<workers;++i) pool.emplace_back(work);
++    work(); pool.clear();
++    return result;
++}
++void check_complete() {
++    for (const auto& [name,p]:pairs) if (!p.used) throw std::runtime_error("LoRA: target not loaded: "+name);
++    if(file) std::fprintf(stderr,"strata: LoRA %zu/%zu native targets applied in private memory (effective scale %.4g)\n",
++                         pairs.size(),pairs.size(),scale);
++}
++}
+diff --git a/engine/sycl/src/core/native_dense.cpp b/engine/sycl/src/core/native_dense.cpp
+index 4860d47..8c4ba37 100644
+--- a/engine/sycl/src/core/native_dense.cpp
++++ b/engine/sycl/src/core/native_dense.cpp
+@@ -3,6 +3,7 @@
+ #include <dpct/dpct.hpp>
+ #include "strata/sycl_queue.hpp"
+ #include "strata/core/native_dense.hpp"
++#include "strata/core/gguf_lora.hpp"
+ #include <cstdlib>
+ #include "strata/core/weights.hpp"
+ #include "strata/artifact/gguf_reader.hpp"
+@@ -432,6 +433,9 @@ bool NativeDense::load(const std::vector<std::string> &shards,
+                 }
+                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(
+                     tensor.type, (int) ref.ne0, (int) ref.ne1);
++                auto adapted = gguf_lora::merge_matrix(tensor.name, int(ref.ne0), int(ref.ne1), int(tensor.type),
++                                                      gguf.tensor_data(tensor), bytes);
++                const uint8_t* host_weights = adapted.empty() ? gguf.tensor_data(tensor) : adapted.data();
+                 void* allocation = nullptr;
+                 auto status =
+                     DPCT_CHECK_ERROR(allocation = dense_alloc(bytes));
+@@ -439,7 +443,7 @@ bool NativeDense::load(const std::vector<std::string> &shards,
+                 if (status == 0)
+                     status = DPCT_CHECK_ERROR(
+                         dpct::get_in_order_queue()
+-                            .memcpy(data.get(), gguf.tensor_data(tensor), bytes)
++                            .memcpy(data.get(), host_weights, bytes)
+                             .wait());
+                 /*
+                 DPCT1000: Error handling if-stmt was detected but could not
+diff --git a/engine/sycl/src/core/native_head.cpp b/engine/sycl/src/core/native_head.cpp
+index 3ee1b26..3aa84ad 100644
+--- a/engine/sycl/src/core/native_head.cpp
++++ b/engine/sycl/src/core/native_head.cpp
+@@ -3,6 +3,7 @@
+ #include <dpct/dpct.hpp>
+ #include "strata/sycl_queue.hpp"
+ #include "strata/core/native_head.hpp"
++#include "strata/core/gguf_lora.hpp"
+ #include "strata/artifact/gguf_reader.hpp"
+ #include "strata/kernels/iq_kernels.hpp"
+ #include "strata/kernels/native_mmvq.hpp"
+@@ -197,7 +198,10 @@ bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
+             bytes_ = 0;
+             return false;
+         }
+-        strata::platform::advise_willneed(gguf.tensor_data(*t), bytes_);   // copied out of the mapping below
++        auto adapted = gguf_lora::merge_matrix(t->name, int(n_embd), int(n_vocab), int(t->type),
++                                              gguf.tensor_data(*t), bytes_);
++        const uint8_t* embedding = adapted.empty() ? gguf.tensor_data(*t) : adapted.data();
++        strata::platform::advise_willneed(embedding, bytes_);   // copied out of the mapping below
+         /*
+         DPCT1048: The original value cudaHostAllocMapped is not meaningful in
+         the migrated code and was removed or replaced with 0. You may need to
+@@ -232,7 +236,7 @@ bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
+                 return by memcpy API to ensure synchronization behavior.
+                 */
+                 DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
+-                    d, gguf.tensor_data(*t), bytes_).wait()) != 0) {
++                    d, embedding, bytes_).wait()) != 0) {
+                 if (d) sycl::free(d, dpct::get_in_order_queue());
+                 /*
+                 DPCT1026: The call to cudaGetLastError was removed because
+@@ -248,7 +252,7 @@ bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
+                          (unsigned long long) (bytes_ >> 20));
+             dev_ = d;
+         } else {
+-            std::memcpy(host_, gguf.tensor_data(*t), bytes_);
++            std::memcpy(host_, embedding, bytes_);
+             void* d = nullptr;
+ #if defined(STRATA_USE_HIP)
+             // #325: the Windows HIP stack can refuse the device alias of a mapped allocation (and, when it gives
+diff --git a/engine/sycl/src/core/verify.cpp b/engine/sycl/src/core/verify.cpp
+index 9ffc897..bce548c 100644
+--- a/engine/sycl/src/core/verify.cpp
++++ b/engine/sycl/src/core/verify.cpp
+@@ -2203,15 +2203,30 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
+         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+         bool sg_ready = false;
+         const bool fuse_route = qwen4_bmg::moe();
+-        const bool route_planned = fuse_route && (n == 1 || (dec_batch && n <= 8)) && NE == 256 && K == 8 &&
+-            ar_on() && !ep_on() && w_router && m_plan_err_ && native_router_enabled() &&
+-            qwen4_bmg::verify(cs->get_device()) && !resident_plan_has_aux(hits_.d_res + l * NE) &&
++        // The cache-bias top-k lives in native_router_topk; the device route plan has no
++        // bias argument, so with STRATA_CACHE_BIAS set use the biased router and keep the
++        // plan builder on its separate resident_plan step instead of the fused planner.
++        static const float router_cache_bias = [] {
++            const char* e = std::getenv("STRATA_CACHE_BIAS");
++            return e ? (float) std::atof(e) : 0.0f;
++        }();
++        const bool bias_route = router_cache_bias > 0.0f && hits_.d_res != nullptr;
++        const bool route_planned_eligible = fuse_route && (n == 1 || (dec_batch && n <= 8)) &&
++            NE == 256 && K == 8 && ar_on() && !ep_on() && w_router && m_plan_err_ &&
++            native_router_enabled() && qwen4_bmg::verify(cs->get_device()) &&
++            !resident_plan_has_aux(hits_.d_res + l * NE) &&
+             !std::getenv("STRATA_RESIDENT_PLAN_COMPACT");
++        const bool route_planned = route_planned_eligible && !bias_route;
+         auto resident_route_plan = [&]() -> Qwen4RoutePlan {
+             return {hits_.d_res + l * NE, hits_.cache_base, slot_off_d_, (long long)hits_.blob,
+                     plan_ + size_t(grp) * (plan_i32_ + 16), (long long)max_t_ * K, m_plan_err_};
+         };
+-        if (route_planned && n == 1) {
++        if (route_planned_eligible && bias_route && n == 1) {
++            project_router_logits(xm, ss.moe.x_bf16, static_cast<const uint16_t*>(w_router->data),
++                                  logits_ + tb * NE, N, NE, cs);
++            native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, 1, cs,
++                               hits_.d_res + l * g.n_expert);
++        } else if (route_planned && n == 1) {
+             project_router_logits(xm, ss.moe.x_bf16, static_cast<const uint16_t*>(w_router->data),
+                                   logits_ + tb * NE, N, NE, cs);
+             native_router_plan_one(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, resident_route_plan(), cs);
+@@ -2227,7 +2242,10 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
+                                           NE, n, cs);
+                 if (route_planned) {
+                     native_router_plan_many(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, resident_route_plan(), cs);
+-                } else native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
++                } else {
++                    const int32_t* route_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
++                    native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs, route_res);
++                }
+             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
+         } else if (fuse_route && dec_batch && n > 1 && NE == 256 && K == 8 && qwen4_bmg::verify(cs->get_device())) {
+             if (!moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K,
+diff --git a/engine/sycl/src/kernels/cuda/dflash2.dp.cpp b/engine/sycl/src/kernels/cuda/dflash2.dp.cpp
+index 4a35ff1..39a2fe6 100644
+--- a/engine/sycl/src/kernels/cuda/dflash2.dp.cpp
++++ b/engine/sycl/src/kernels/cuda/dflash2.dp.cpp
+@@ -777,6 +777,95 @@ void gemm4p_nc(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const floa
+     }
+ }
+ 
++// Q8_0 SIMD16 pair kernel: mirrors gemm4p_launch with tiled int8 weights (4096 B / 8-row 512-col step)
++template <int R, int NC, int PAIRS, int UNR>
++void gemm8p_launch(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const float* xd, int n_in, int rows) {
++    constexpr int SUBS = 8 / R;
++    const size_t pairs = (size_t) (rows / 8) * SUBS;
++    q->submit([&](sycl::handler& hd) {
++        sycl::local_accessor<float, 1> slm((size_t) PAIRS * R * NC * 16, hd);
++        hd.parallel_for(sycl::nd_range<1>((pairs / PAIRS) * PAIRS * 32, PAIRS * 32), [=](nd_item<1> it) DF2_SG16 {
++            const sycl::sub_group sg = it.get_sub_group();
++            const int l16 = (int) sg.get_local_linear_id();
++            const int sgi = (int) (it.get_local_id(0) >> 4);
++            const int pair = sgi >> 1, half = sgi & 1;
++            const int lane = half * 16 + l16;
++            const size_t gp = it.get_group(0) * PAIRS + pair;
++            const int row_g = (int) (gp / SUBS) * 8, sub = (int) (gp % SUBS);
++            const Df2Seg sgm = df2_pick(segs, row_g);
++            const int row0 = row_g - sgm.row0;
++            const int nb = n_in / 32, steps = nb / 16;
++            const sycl::int4* wq = reinterpret_cast<const sycl::int4*>(sgm.q + (size_t) row0 * n_in) + lane + sub * R * 32;
++            const sycl::half* wd = sgm.d + (size_t) row0 * nb + (lane >> 1) + sub * R * 16;
++            const sycl::int4* xv = reinterpret_cast<const sycl::int4*>(xq) + lane;
++            float acc[R][NC];
++#pragma unroll
++            for (int r = 0; r < R; ++r)
++#pragma unroll
++                for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
++#pragma unroll UNR
++            for (int st = 0; st < steps; ++st) {
++                sycl::int4 w[R];
++                float dw[R];
++#pragma unroll
++                for (int r = 0; r < R; ++r) {
++                    w[r] = wq[(size_t) st * 256 + r * 32];
++                    dw[r] = (float) wd[(size_t) st * 128 + r * 16];
++                }
++                float xs[NC];
++#pragma unroll
++                for (int c = 0; c < NC; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
++#pragma unroll
++                for (int c = 0; c < NC; ++c) {
++                    const sycl::int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
++#pragma unroll
++                    for (int r = 0; r < R; ++r) {
++                        int isum = STRATA_DP4A(w[r].x(), x.x(), 0);
++                        isum = STRATA_DP4A(w[r].y(), x.y(), isum);
++                        isum = STRATA_DP4A(w[r].z(), x.z(), isum);
++                        isum = STRATA_DP4A(w[r].w(), x.w(), isum);
++                        acc[r][c] = sycl::fma(dw[r] * xs[c], (float) isum, acc[r][c]);
++                    }
++                }
++            }
++            if (half == 1) {
++#pragma unroll
++                for (int r = 0; r < R; ++r)
++#pragma unroll
++                    for (int c = 0; c < NC; ++c) slm[((pair * R + r) * NC + c) * 16 + l16] = acc[r][c];
++            }
++            sycl::group_barrier(it.get_group());
++            if (half == 0) {
++#pragma unroll
++                for (int r = 0; r < R; ++r)
++#pragma unroll
++                    for (int c = 0; c < NC; ++c) {
++                        float v = acc[r][c] + slm[((pair * R + r) * NC + c) * 16 + l16];
++                        v += xorf(sg, v, 8);
++                        v += xorf(sg, v, 4);
++                        v += xorf(sg, v, 2);
++                        v += xorf(sg, v, 1);
++                        if (l16 == 0) sgm.y[(size_t) c * sgm.n_out + row0 + sub * R + r] = v;
++                    }
++            }
++        });
++    });
++}
++
++template <int R, int PAIRS, int UNR>
++void gemm8p_nc(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const float* xd, int n_in, int rows, int ncols) {
++    switch (ncols) {
++        case 1: gemm8p_launch<R, 1, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++        case 2: gemm8p_launch<R, 2, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++        case 3: gemm8p_launch<R, 3, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++        case 4: gemm8p_launch<R, 4, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++        case 5: gemm8p_launch<R, 5, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++        case 6: gemm8p_launch<R, 6, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++        case 7: gemm8p_launch<R, 7, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++        default: gemm8p_launch<R, 8, PAIRS, UNR>(q, segs, xq, xd, n_in, rows); break;
++    }
++}
++
+ // ---- planar quantization / norm kernels
+ void quant_rows_launch(sycl::queue* q, const float* x, int K, int ncols, int8_t* xq, float* xd) {
+     q->parallel_for(sycl::nd_range<2>({(size_t) ncols, (size_t) ((K / 32 + 7) / 8) * 256}, {1, 256}), [=](nd_item<2> it) DF2_SG32 {
+@@ -935,11 +1024,13 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
+         const int nc = std::min(8, ncols - c0);
+         Df2Segs segs;
+         int rows = 0;
++        const bool is_q4 = mats[0].q4;
+         for (int i = 0; i < n; ++i) {
+             if (mats[i].n_out % 16 != 0) throw std::invalid_argument("df2_gemm: n_out must be a multiple of 16");
+-            if (!mats[i].q4) throw std::invalid_argument("df2_gemm: the SYCL drafter runs the Q4_0 pack only");
++            if (mats[i].q4 != is_q4) throw std::invalid_argument("df2_gemm: mixed Q4_0 and Q8_0 matrices in one launch");
+             const int8_t* qw = static_cast<const int8_t*>(mats[i].w);
+-            segs.s[i] = Df2Seg{qw, reinterpret_cast<const sycl::half*>(qw + (size_t) mats[i].n_out * n_in / 2),
++            const size_t q_bytes = is_q4 ? ((size_t) mats[i].n_out * n_in / 2) : ((size_t) mats[i].n_out * n_in);
++            segs.s[i] = Df2Seg{qw, reinterpret_cast<const sycl::half*>(qw + q_bytes),
+                                mats[i].y + (size_t) c0 * mats[i].n_out, mats[i].n_out, rows};
+             rows += mats[i].n_out;
+         }
+@@ -947,6 +1038,11 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
+         const int8_t* xqp = static_cast<const int8_t*>(xq) + (size_t) c0 * n_in;
+         const float* xdp = xd + (size_t) c0 * (n_in / 32);
+         sycl::queue* q = strata::q_of(stream);
++        if (!is_q4) {
++            if (rows <= 1024) gemm8p_nc<1, 2, 2>(q, segs, xqp, xdp, n_in, rows, nc);
++            else              gemm8p_nc<2, 2, 2>(q, segs, xqp, xdp, n_in, rows, nc);
++            continue;
++        }
+         static const int env_v = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();
+         const int v = g_gemm_variant != 0 ? g_gemm_variant : env_v != 0 ? env_v : DF2_Q4_AUTO(rows);
+ #ifdef STRATA_Q4S_BMG_AOT
+@@ -1214,8 +1310,24 @@ void df2_q4_tile(const void* blocks_, void* qs_, void* dpl_, int n_in, int64_t c
+     });
+ }
+ 
+-void df2_q8_tile(const void*, void*, void*, int, int64_t, void*) {
+-    throw std::invalid_argument("df2_q8_tile: the SYCL drafter runs the Q4_0 pack only");
++void df2_q8_tile(const void* blocks_, void* qs_, void* dpl_, int n_in, int64_t count, void* stream) {
++    const uint8_t* blocks = static_cast<const uint8_t*>(blocks_);
++    int8_t* qs = static_cast<int8_t*>(qs_);
++    uint16_t* dpl = static_cast<uint16_t*>(dpl_);
++    strata::q_of(stream)->parallel_for(sycl::nd_range<1>((size_t) ((count + 255) / 256) * 256, 256), [=](nd_item<1> it) {
++        const int64_t b = (int64_t) it.get_global_id(0);
++        if (b >= count) return;
++        const int nb = n_in / 32;
++        const int64_t row = b / nb;
++        const int blk = (int) (b % nb);
++        const int64_t g = row / 8;
++        const int r = (int) (row % 8), st = blk / 16, bi = blk % 16;
++        const uint8_t* src = blocks + b * 34;
++        dpl[(g * 8 * nb) + (int64_t) st * 128 + r * 16 + bi] = (uint16_t) src[0] | ((uint16_t) src[1] << 8);
++        int8_t* o = qs + g * 8 * (int64_t) n_in + (int64_t) st * 4096 + r * 512 + bi * 32;
++        #pragma unroll
++        for (int i = 0; i < 32; ++i) o[i] = (int8_t) src[2 + i];
++    });
+ }
+ 
+ // ---- top-16
+diff --git a/engine/sycl/src/kernels/cuda/native_router.dp.cpp b/engine/sycl/src/kernels/cuda/native_router.dp.cpp
+index 0a39681..5ca9c4a 100644
+--- a/engine/sycl/src/kernels/cuda/native_router.dp.cpp
++++ b/engine/sycl/src/kernels/cuda/native_router.dp.cpp
+@@ -31,6 +31,8 @@
+ #include <cfloat>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdio>
++#include <cstdlib>
+ #include <stdexcept>
+ 
+ namespace strata::kernels {
+@@ -218,7 +220,102 @@ bool native_router_topk_supported(int n_expert, int k) {
+     return (n_expert == 512 && k == 10) || (n_expert == 256 && (k == 10 || k == 8));
+ }
+ 
+-void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream) {
++__dpct_inline__ void route_adaptive_256_top8(
++    const float *__restrict__ logits, int32_t *__restrict__ ids,
++    float *__restrict__ weights, const int32_t *__restrict__ d_res,
++    float topk_mass, int topk_min, float cache_bias, int bias_min_rank) {
++    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
++    logits += (size_t)item_ct1.get_group(2) * 256;
++    ids += (size_t)item_ct1.get_group(2) * 8;
++    weights += (size_t)item_ct1.get_group(2) * 8;
++    if (item_ct1.get_local_id(1) != 0) return;
++    const int lane = item_ct1.get_local_id(2);
++    float values[8];
++    uint32_t res_mask = 0u;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const int idx = lane + i * 32;
++        values[i] = logits[idx];
++        if (d_res != nullptr && cache_bias > 0.0f && d_res[idx] >= 0) res_mask |= (1u << i);
++    }
++    sycl::group_barrier(item_ct1.get_sub_group());
++    float maximum = -INFINITY;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) maximum = sycl::max(maximum, values[i]);
++    maximum = warp_max(maximum);
++    float sum = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        values[i] = sycl::native::exp(values[i] - maximum);
++        sum += values[i];
++    }
++    const float reciprocal = 1.0f / warp_sum(sum);
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        values[i] *= reciprocal;
++        if (sycl::isnan(values[i])) values[i] = -FLT_MAX;
++    }
++    int sel_id = 0;
++    float sel_val = 0.0f;
++    float r_vals[8];
++    float top8_sum = 0.0f;
++    for (int rank = 0; rank < 8; ++rank) {
++        const bool use_bias = (d_res != nullptr && cache_bias > 0.0f && rank >= bias_min_rank);
++        float best_score = values[0];
++        float best_val = values[0];
++        if (use_bias && (res_mask & 1u) && best_score > 0.0f) best_score *= (1.0f + cache_bias);
++        int expert = lane;
++#pragma unroll
++        for (int i = 1; i < 8; ++i) {
++            float v = values[i];
++            float sc = (use_bias && ((res_mask >> i) & 1u) && v > 0.0f) ? (v * (1.0f + cache_bias)) : v;
++            if (sc > best_score) { best_score = sc; best_val = v; expert = lane + i * 32; }
++        }
++#pragma unroll
++        for (int mask = 16; mask; mask >>= 1) {
++            const float other_sc = dpct::experimental::permute_sub_group_by_xor(
++                0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
++                best_score, mask);
++            const float other_val = dpct::experimental::permute_sub_group_by_xor(
++                0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
++                best_val, mask);
++            const int other_id = dpct::experimental::permute_sub_group_by_xor(
++                0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
++                expert, mask);
++            if (other_sc > best_score || (other_sc == best_score && other_id < expert)) {
++                best_score = other_sc; best_val = other_val; expert = other_id;
++            }
++        }
++        if ((expert & 31) == lane) values[expert / 32] = -INFINITY;
++        if (rank == lane) { sel_id = expert; sel_val = best_val; }
++        r_vals[rank] = best_val;
++        top8_sum += best_val;
++    }
++    int k_eff = 8;
++    float kept_sum = top8_sum;
++    if (topk_mass > 0.0f && topk_min < 8) {
++        const float target = topk_mass * top8_sum;
++        kept_sum = 0.0f;
++        for (int r = 0; r < 8; ++r) {
++            kept_sum += r_vals[r];
++            if (r + 1 >= topk_min && kept_sum >= target) { k_eff = r + 1; break; }
++        }
++    }
++    kept_sum = sycl::max(kept_sum, 6.103515625e-5f);
++    const float inv_sum = 1.0f / kept_sum;
++    if (lane < 8) {
++        if (lane < k_eff) {
++            ids[lane] = sel_id;
++            weights[lane] = sel_val * inv_sum;
++        } else {
++            ids[lane] = -1;
++            weights[lane] = 0.0f;
++        }
++    }
++}
++
++void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream,
++                        const int32_t* d_res) {
+     if (k == 10 && (n_expert == 512 || n_expert == 256)) {
+         if (n_tok == 1 && n_expert == 512) native_router_top10(logits, ids, weights, stream);
+         else native_router_top10_multi_ne(logits, ids, weights, n_tok, n_expert, stream);
+@@ -228,6 +325,45 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
+         !valid(logits, (size_t) n_tok * 256 * 4) || !valid(ids, (size_t) n_tok * 8 * 4) ||
+         !valid(weights, (size_t) n_tok * 8 * 4))
+         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
++    static const float topk_mass = [] {
++        const char* e = std::getenv("STRATA_TOPK_MASS");
++        return e ? (float) std::atof(e) : 0.0f;
++    }();
++    static const int topk_min = [] {
++        const char* e = std::getenv("STRATA_TOPK_MIN");
++        int v = e ? std::atoi(e) : 8;
++        return v < 1 ? 1 : (v > 8 ? 8 : v);
++    }();
++    static const float cache_bias = [] {
++        const char* e = std::getenv("STRATA_CACHE_BIAS");
++        return e ? (float) std::atof(e) : 0.0f;
++    }();
++    static const int bias_min_rank = [] {
++        const char* e = std::getenv("STRATA_CACHE_BIAS_MIN_RANK");
++        int v = e ? std::atoi(e) : 4;
++        return v < 0 ? 0 : (v > 8 ? 8 : v);
++    }();
++    static const bool logged = [&] {
++        if ((topk_mass > 0.0f && topk_min < 8) || cache_bias > 0.0f) {
++            std::fprintf(stderr, "strata router: adaptive top-k mass=%.3f min=%d, cache_bias=%.3f min_rank=%d\n",
++                         topk_mass, topk_min, cache_bias, bias_min_rank);
++        }
++        return true;
++    }();
++    (void) logged;
++    if ((topk_mass > 0.0f && topk_min < 8) || (cache_bias > 0.0f && d_res != nullptr)) {
++        const float tm = topk_mass;
++        const int tmin = topk_min;
++        const float cb = cache_bias;
++        const int bmr = bias_min_rank;
++        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
++            ->template parallel_for<dpct_kernel_name<class route_256_top8_adaptive>>(
++                sycl::nd_range<3>(sycl::range(1, 1, (unsigned) n_tok) * sycl::range(1, 8, 32), sycl::range(1, 8, 32)),
++                [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
++                    route_adaptive_256_top8(logits, ids, weights, d_res, tm, tmin, cb, bmr);
++                });
++        return;
++    }
+     strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+         ->template parallel_for<dpct_kernel_name<class route_256_top8_multi>>(
+             sycl::nd_range<3>(sycl::range(1, 1, (unsigned) n_tok) * sycl::range(1, 8, 32), sycl::range(1, 8, 32)),
+diff --git a/engine/sycl/src/program/generate.cpp b/engine/sycl/src/program/generate.cpp
+index 5567203..8c6c1c9 100644
+--- a/engine/sycl/src/program/generate.cpp
++++ b/engine/sycl/src/program/generate.cpp
+@@ -88,6 +88,7 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
+ #include "strata/program/adapt_decay.hpp"
+ #include "strata/program/split_rules.hpp"
+ #include "strata/kernels/qsa.hpp"
++#include "strata/core/gguf_lora.hpp"
+ #include "strata/core/native_head.hpp"
+ #include "strata/core/verify.hpp"
+ #include "strata/core/mtp.hpp"
+@@ -531,6 +532,8 @@ struct Options {
+     bool native_router = false;       // pinned fused 512-expert top-10 router
+     bool cpu_oracle_q8_0 = false;      // pinned x86 activation scales/codes at both expert stages
+     std::string native_head_gguf;      // native output.weight experiment; same model shard as the pack
++    std::string lora_path;
++    float lora_scale = 1.0f;
+     std::vector<std::string> native_dense_gguf; // repeat for native GDN/QSA projection shards
+     /// Every shard of --native's model (strata::gguf_split_paths: the metadata shard first; a missing shard is an
+     /// error) and of --native-head-gguf's (the same list unless that names another model).
+@@ -900,6 +903,7 @@ void usage() {
+                  "  --native-ple-postops  experimental pinned PLE postprojection arithmetic\n"
+                  "  --native-router       experimental pinned CUDA 512-expert top-10 routing\n"
+                  "  --cpu-oracle-q8-0     experimental pinned CPU expert quantization and dot reduction\n"
++                 "  --lora-scaled FILE:SCALE  load a rank-one Qwen4 GGUF adapter into private native weights\n"
+                  "  --native SHARD1      every full-context native path at once (plan v0.3 P1): stream-token,\n"
+                  "                       GR MMVF, BF16, head, dense + PLE key, MoE combine, GDN, router, QSA,\n"
+                  "                       indexer, RoPE, PLE postops, and the CPU q8_0 contract unless the\n"
+@@ -2061,6 +2065,17 @@ int main(int argc, char **argv) try {
+         else if (a == "--native-ple-postops") o.native_ple_postops = true;
+         else if (a == "--native-router") o.native_router = true;
+         else if (a == "--cpu-oracle-q8-0") o.cpu_oracle_q8_0 = true;
++        else if (a == "--lora-scaled") {
++            std::string v = next("--lora-scaled");
++            size_t sep = v.rfind(':');
++            if (!o.lora_path.empty() || sep == std::string::npos || sep == 0 || sep+1 == v.size()) {
++                std::fprintf(stderr,"--lora-scaled expects one FILE:SCALE\n"); return 2;
++            }
++            char* end = nullptr;
++            o.lora_scale = std::strtof(v.c_str()+sep+1,&end);
++            if (*end || !std::isfinite(o.lora_scale)) { std::fprintf(stderr,"invalid LoRA scale\n"); return 2; }
++            o.lora_path = v.substr(0,sep);
++        }
+         else if (a == "--native") o.native_preset = next("--native");
+         else if (a == "--native-head-gguf") o.native_head_gguf = next("--native-head-gguf");
+         else if (a == "--embd-gguf") o.embd_gguf = next("--embd-gguf");
+@@ -2753,6 +2768,15 @@ int main(int argc, char **argv) try {
+     }
+     strata::spin_drafts_need_long_bound(o.spec >= 2 && o.mtp.empty());   // spin_max: drafting without MTP waits long
+     strata::core::layer_set_shared_early(!o.shared_late);
++    if (!o.lora_path.empty()) {
++        if (o.native_preset.empty() || o.mmap_experts || o.stream_experts || !o.shared_expert_arena.empty()
++                || !o.layer_split.empty() || o.no_ple || std::getenv("STRATA_ARENA_MMAP")) {
++            std::fprintf(stderr,"LoRA requires native weights, PLE and a private expert arena on a single device\n");
++            return 2;
++        }
++        try { strata::core::gguf_lora::open(o.lora_path,o.lora_scale); }
++        catch (const std::exception& e) { std::fprintf(stderr,"%s\n",e.what()); return 2; }
++    }
+     if (!o.native_preset.empty()) {
+         try {
+             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
+@@ -3665,6 +3689,19 @@ int main(int argc, char **argv) try {
+             ss.ple.w.key_native_type = wk->native_type;
+             ss.ple.w.key_native_q8_1 = wk->native_q8_1;
+         }
++        if (strata::core::gguf_lora::has("blk.1.ple_value.weight")) {
++            const size_t bytes = size_t(g.n_embd)*g.n_embd*sizeof(uint16_t);
++            if (wv->bytes != bytes || wv->ne0 != g.n_embd || wv->ne1 != g.n_embd ||
++                wv->kind != strata::core::WeightKind::Bf16InF32) {
++                std::fprintf(stderr,"LoRA: incompatible BF16 PLE value matrix\n"); return 1;
++            }
++            std::vector<uint8_t> raw(bytes);
++            auto& queue = dpct::get_in_order_queue();
++            queue.memcpy(raw.data(),wv->data,bytes).wait_and_throw();
++            auto patched = strata::core::gguf_lora::merge_matrix("blk.1.ple_value.weight",
++                              int(g.n_embd),int(g.n_embd),30,raw.data(),bytes);
++            queue.memcpy(const_cast<void*>(static_cast<const void*>(wv->data)),patched.data(),bytes).wait_and_throw();
++        }
+         ss.ple.w.value_bf16 = (const uint16_t*) wv->data;
+         ss.ple.w.norm_key = (const float*) wnk->data;
+         ss.ple.w.norm_query = (const float*) wnq->data;
+@@ -5253,6 +5290,7 @@ int main(int argc, char **argv) try {
+                          "docs/DETAILS.md ('Running it at startup').\n");
+         }
+ #endif
++        strata::core::gguf_lora::check_complete();
+         srcp = &arena_src;
+     }
+     const strata::core::CpuExpertsConfig cpu_exp_cfg = strata::core::parse_cpu_experts_env(
+@@ -9171,6 +9209,8 @@ int main(int argc, char **argv) try {
+                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
+                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
+                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
++                if (strata::core::gguf_lora::enabled())
++                    c.switches.emplace_back("gguf_lora_private_v1", (int64_t)strata::core::gguf_lora::identity());
+                 config_fp = strata::core::session_config_fingerprint(c);
+             }
+             id.model = *model_fp;
+@@ -10496,6 +10536,7 @@ int main(int argc, char **argv) try {
+         // EOF after QUIT used to lock a destroyed mutex (undefined behaviour; an abort on macOS).
+         struct StdinShared {
+             std::atomic<bool> stop_req{false};
++            std::atomic<float> live_temp{-1.0f};
+             std::mutex mu;
+             std::condition_variable cv;
+             std::deque<std::string> lines;
+@@ -10503,6 +10544,7 @@ int main(int argc, char **argv) try {
+         };
+         const auto in_shared = std::make_shared<StdinShared>();
+         std::atomic<bool>& stop_req = in_shared->stop_req;
++        std::atomic<float>& live_temp = in_shared->live_temp;
+         std::mutex& in_mu = in_shared->mu;
+         std::condition_variable& in_cv = in_shared->cv;
+         std::deque<std::string>& in_lines = in_shared->lines;
+@@ -10539,6 +10581,11 @@ int main(int argc, char **argv) try {
+             while (getline_fd(l)) {
+                 if (!l.empty() && l.back() == '\r') l.pop_back();
+                 if (l == "STOP") { st->stop_req.store(true); continue; }
++                if (l.rfind("TEMP ", 0) == 0) {
++                    const float t = (float) std::atof(l.c_str() + 5);
++                    if (std::isfinite(t) && t >= 0.0f) st->live_temp.store(t, std::memory_order_relaxed);
++                    continue;
++                }
+                 std::lock_guard<std::mutex> lk(st->mu);
+                 st->lines.push_back(l);
+                 st->cv.notify_one();
+@@ -10634,7 +10681,7 @@ int main(int argc, char **argv) try {
+             // counted: 48 x 512 = 24576 on Qwen3.8-Flash-Next), so the Monitor shows expert_slots / experts
+             std::printf("INFO context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
+                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
+-                        "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
++                        "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s lora_targets=%zu lora_scale=%.6g arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
+                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
+                         "conversation_cache_min_free_mib=%lld tail_role_token=%lld vram_elastic=%d%s engine=" STRATA_VERSION "\n",
+                         (long long) o.max_context, o.kv.c_str(),
+@@ -10644,6 +10691,7 @@ int main(int argc, char **argv) try {
+                         (long long) slots_primary, (long long) mib_primary,
+                         o.spec, o.mtp_max_t,
+                         o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
++                        strata::core::gguf_lora::count(), o.lora_path.empty() ? 0.0 : double(o.lora_scale),
+                         (long long) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20),
+                         pool.workers(), o.pcie_frac,
+                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
+@@ -10683,7 +10731,7 @@ int main(int argc, char **argv) try {
+                 }).detach();
+         }
+         strata::uc_probe("ready");
+-        std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
++        std::printf("READY %lld stop temp\n", (long long) o.max_context);   // "stop": STOP, "temp": live TEMP <float>
+         std::fflush(stdout);
+         std::string line;
+         int64_t rounds = 0;
+@@ -13144,6 +13192,7 @@ int main(int argc, char **argv) try {
+             req_sp.penalty_freq = req_penalty_freq;
+             req_sp.penalty_present = req_penalty_present;
+             req_sp.counter = 0;
++            live_temp.store(-1.0f, std::memory_order_relaxed);
+             ver.set_sampling(req_sp);
+             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
+             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+@@ -14257,6 +14306,14 @@ int main(int argc, char **argv) try {
+                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
+                     }
+                 }
++                const float lt = live_temp.exchange(-1.0f, std::memory_order_relaxed);
++                if (lt >= 0.0f) {
++                    req_sp.temperature = lt;
++                    req_sp.greedy = lt <= 0.0f;
++                    ver.set_sampling(req_sp);
++                    if (pipe) ver_b.set_sampling(req_sp);
++                    if (use_mtp) mtp.set_draft_sampling(req_sp);
++                }
+                 int T = draft_on ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
+                 {   // the window rule of this request's ACTIVE source (spec/window_rule.hpp)
+                     strata::spec::WindowRuleIn wr;
+diff --git a/terminal/strata_control/vram_fit.py b/terminal/strata_control/vram_fit.py
+index 4b5cd62..2306bcd 100644
+--- a/terminal/strata_control/vram_fit.py
++++ b/terminal/strata_control/vram_fit.py
+@@ -391,7 +391,7 @@ def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None
+     pf = flag("--prefill") or "auto"
+     fr = plan(model, float(vram_mib) / 1024.0, ctx, flag("--kv") or "int8", reserve, pf, vendor, title=str(cfg.get("model_name") or "This model"),
+               ctx_fixed=True, reserve_fixed=(vendor in SINGLE_MEASURED_VENDORS) or ("--vram-reserve-mib" in user),
+-              prefill_fixed=not str(pf).startswith("auto"), slots=n, kv_resident=kv_resident, drafter=drafter_of(args),
++              prefill_fixed=(not str(pf).startswith("auto")) or ("--prefill" in user), slots=n, kv_resident=kv_resident, drafter=drafter_of(args),
+               kv_fixed="--kv-resident" in user)
+     note = " ".join(x for x in (mtp_note, fr.line) if x)
+     if not fr.changed:
