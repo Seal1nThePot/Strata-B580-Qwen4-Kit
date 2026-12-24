@@ -6,7 +6,7 @@
 
 **[2026-12-23 更新：v0.2.41 合并补丁与 GGUF LoRA 移植](docs/v0.2.41-lora-port-20261223.md)**
 
-上游基准已升级到 `Niko1221/Strata v0.2.41`（Engine `0.1.93`）。新增统一补丁 [`patches/0.2.41-b580-qwen4-kit.patch`](patches/0.2.41-b580-qwen4-kit.patch)（13 个文件，+567 / -24 行），合并 `bmg-g21` AOT 精简与 `native_router` cache-bias、SYCL `Q8_0` DFlash2、`vram_fit --prefill auto`、Live TEMP，以及旧生产栈的 **GGUF LoRA 私有内存注入**。构建使用 [`build-v0.2.41-bmg-g21.cmd`](build-v0.2.41-bmg-g21.cmd)。实测 LoRA 122/122 目标全部生效、decode 与无 LoRA 对照同档（单轮结果与限制见报告）。旧 v0.2.30 的 4 个拆分补丁保留作历史参考。
+上游基准已升级到 `Niko1221/Strata v0.2.41`（Engine `0.1.93`）。新增统一补丁 [`patches/0.2.41-b580-qwen4-kit.patch`](patches/0.2.41-b580-qwen4-kit.patch)（13 个文件，+567 / -24 行），合并 `bmg-g21` AOT 精简与 `native_router` cache-bias、SYCL `Q8_0` DFlash2、`vram_fit --prefill auto`、Live TEMP，以及旧生产栈的 **GGUF LoRA 私有内存注入**。构建使用 [`build-v0.2.41-bmg-g21.cmd`](build-v0.2.41-bmg-g21.cmd)。实测 LoRA 122/122 目标全部生效、MTP-3 下 decode 与无 LoRA 对照同档；另补测 DFlash2 Q4_0 得中文/Python/文档 71.7 / 114.8 / 93.4 tok/s（单轮，MTP 主表中文 74.1；详见报告）。旧 v0.2.30 的 4 个拆分补丁保留作历史参考。
 
 **[2026-12-14 更新：xhigh 退火与有效输出检查](docs/b580-xhigh-20261214.md)**
 
